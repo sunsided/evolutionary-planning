@@ -206,7 +206,7 @@ which keep σ stationary at a success rate of exactly 1/5.
 Exactly Figure 6 and Table 1 of Hansen (2016, arXiv:1604.00772), including the negative
 ("active") weights (49)–(53), `hσ` and `δ(hσ)`, the `n/‖C^{-1/2} y‖²` rescaling (46) of
 negative-weight steps and the exact `E‖N(0,I)‖` approximation. The eigendecomposition is a
-cyclic Jacobi method (exact up to rounding, robust for symmetric matrices, `no_std`), run
+Householder reduction to tridiagonal form followed by implicit QL, run
 lazily every `max(1, ⌊1/(10 n (c1 + cμ))⌋)` generations (Appendix B.2); C is symmetrised
 before each decomposition. Termination criteria from Appendix B.3: NoEffectAxis,
 NoEffectCoord, ConditionCov, EqualFunValues, Stagnation, TolXUp, TolFun, TolX, plus the budget.
@@ -222,12 +222,12 @@ the counts.
 
 | Problem | n | this crate | pycma 4.6.0 | fcmaes-core 0.5.0 |
 |---|---|---|---|---|
-| sphere | 20 | 2820 | | 2832 |
-| ellipsoid, condition `1e6` | 20 | 12924 | 12948 | 12900 |
-| ellipsoid | 40 | 48180 | 48435 | 44775 |
-| ellipsoid | 80 | 196163 | 195738 | 163608 |
-| rotated ellipsoid | 80 | 194531 | | 164084 |
-| Rosenbrock | 40 | 62565 | | 58485 |
+| sphere | 20 | 2808 | | 2832 |
+| ellipsoid, condition `1e6` | 20 | 13020 | 12948 | 12900 |
+| ellipsoid | 40 | 48240 | 48435 | 44775 |
+| ellipsoid | 80 | 195075 | 195738 | 163608 |
+| rotated ellipsoid | 80 | 194973 | | 164084 |
+| Rosenbrock | 40 | 63465 | | 58485 |
 
 pycma uses the weights of the tutorial as well. fcmaes-core has slightly different learning rates
 and another rule for the negative update, probably the reason why it is faster on the ellipsoid
@@ -480,8 +480,8 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 - **CMA-ES Figure 7.** Table 1's formulas give weight sums of -0.988, -0.649, -0.424 and
   -0.286 for n = 5, 10, 25, 100 (exactly `-c_1/c_μ`); the figure prints -0.95, -0.63, -0.42,
   -0.28. Table 1 is implemented and tested exactly; the figure is checked to 0.05.
-- **CMA-ES eigendecomposition** by cyclic Jacobi, warm-started from the previous basis,
-  instead of LAPACK; same decomposition up to rounding.
+- **CMA-ES eigendecomposition** in the crate itself instead of LAPACK; same decomposition up to
+  rounding.
 - **RADES**: the paper leaves open which archive member to delete on overflow (a random one
   here) and whether `r1 = r2` is allowed (redrawn here, as a zero difference vector is
   useless).
@@ -533,7 +533,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 
 | Paper | What is used | Where | Deviations |
 |---|---|---|---|
-| Hansen, *The CMA Evolution Strategy: A Tutorial* (arXiv:1604.00772) | Fig. 6, Table 1 (2016 defaults with negative weights), Appendix B.2 lazy eigendecomposition, B.3 termination criteria, B.5 penalisation (63) | `cmaes` | Jacobi instead of LAPACK; IPOP from Auger and Hansen (2005), referenced by the tutorial |
+| Hansen, *The CMA Evolution Strategy: A Tutorial* (arXiv:1604.00772) | Fig. 6, Table 1 (2016 defaults with negative weights), Appendix B.2 lazy eigendecomposition, B.3 termination criteria, B.5 penalisation (63) | `cmaes` | Own eigendecomposition instead of LAPACK; IPOP from Auger and Hansen (2005), referenced by the tutorial |
 | Olesen, Nguyen, Palm, Risi, *Evolutionary Planning in Latent Space* (arXiv:2011.11293) | RMHC over a forward model, shift buffering, undiscounted return | `rhea`, `hill_climb` | the model is the caller's (no VAE/MDRNN); costs instead of rewards |
 | Yue et al., *Evolutionary-Based Online Motion Planning Framework for Quadruped Robot Jumping* (arXiv:2309.07633) | DE with Latin hypercube initialisation, pre-motion warm-start library with a distance threshold | `de`, `trajectory` | the paper's DE is implemented; its warm-start library is additionally used with CMA-ES for online trajectory re-planning (the brief asked for ES); no centroidal dynamics |
 | Williams, Drews, Goldfain, Rehg, Theodorou, *Information Theoretic Model Predictive Control: Theory and Applications to Autonomous Driving* (arXiv:1707.02342) | Algorithms 1 and 2: importance-weighted control updates, base distribution, exploring samples, clamped controls, Savitzky-Golay smoothing, receding horizon | `mppi` | exact importance weights for exploring samples, diagonal `Σ`; no GPU rollouts (ask/tell instead) |
