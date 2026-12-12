@@ -445,6 +445,20 @@ total path length plus a price per time step (plus penalties for robots without 
 the cost to minimise with RADES, DE or CMA-ES. Without the time price the straight middle row
 plus waiting makes almost every configuration cost the same (checked by a test).
 
+There are two scenes. In `crossing` the robots drive straight and the coarsest lattice is optimal.
+In `turning` they turn left and right, which needs coordination. Costs with eight robots, medians
+over 9 seeds with the paper's 300 evaluations (`cargo run --release --example intersection`):
+
+| Scene | Coarsest lattice | RADES | DE | CMA-ES |
+|---|---|---|---|---|
+| `crossing` | 412.0 | 421.0 | 424.0 | 412.0 |
+| `turning` | 428.5 | 428.5 | 436.7 | 416.2 |
+
+The best plan found for `turning` with thousands of evaluations costs 408.3. The lattices that are
+best for every robot alone cost 419.7 together. Turns alone do not make a scene hard: with robots
+arriving at the same time and the safety distance of `crossing`, these lattices had no conflicts
+and were optimal.
+
 ### Evolutionary programmer
 
 After Lou, Ding and Wu (2022): an 18-bit genome encodes a GA configuration for graph path
@@ -515,7 +529,8 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   NSGA-II front under an STL constraint that satisfies it.
 - GLEAM chains: a diffusion-model run evolves a typed move/turn program to a target.
 - Intersection: plans are collision-free, the objective is not flat, RADES beats the median
-  random configuration.
+  random configuration. With turning robots neither the coarsest lattice nor the lattices tuned
+  for every robot alone are optimal.
 - Operators: property tests (permutation operators keep permutations, bounds respected, chain
   operators keep gene multisets where they should).
 
@@ -535,7 +550,8 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   useless).
 - **Intersection benchmark**: prioritised space-time Dijkstra replaces dRRT* as the
   coordinator; one roadmap edge per time step; the cost adds a price per time step to the
-  paper's total length, because with waiting allowed the length alone is nearly constant.
+  paper's total length, because with waiting allowed the length alone is nearly constant. The
+  scenes are our own, as the paper shows its scenes only as pictures without coordinates.
 - **2309.07633**: the paper's DE + LHS + pre-motion library is implemented in `de`; the same
   library also warm-starts CMA-ES in `trajectory` for ES-based online
   trajectory optimisation. No centroidal dynamics.

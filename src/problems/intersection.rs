@@ -21,7 +21,13 @@
 //! lattice (`b_i = 6` for all) happens to be conflict-free, so the optimum sits at that corner
 //! of the box (cost 412 for eight robots) and the heights `h_i` only matter for
 //! configurations that need detours. It is a smoke benchmark for the optimisers rather than
-//! a hard coordination problem; scenes with turning robots are an open extension.
+//! a hard coordination problem.
+//!
+//! [`Intersection::turning`] is the harder scene: robots turn left and right, arrive one after the
+//! other and keep a larger distance. Cutting a bend well takes a height between the bounds, and the
+//! best lattice of a robot depends on those of the others. With eight robots the coarsest lattice
+//! costs about 5 % more than the best plan found, and the lattices that are best for every robot
+//! alone about 3 % more.
 //!
 //! ```
 //! use evolutionary_planning::de::rades::{Config, Rades};
@@ -130,6 +136,45 @@ impl Intersection {
                 }
             })
             .collect();
+
+        Self::scene(robots, 1.5)
+    }
+
+    /// The crossing of [`Intersection::crossing`] with up to twelve robots, two thirds of which
+    /// turn. Robots 0–3 turn left, 4–7 turn right and 8–11 drive straight; in each group they come
+    /// from the west, south, east and north. Every group starts 4 units behind the one before, and
+    /// within a group every robot starts 2 units farther away than the one before, as arrivals from
+    /// the four roads are not synchronised. The safety distance is `3.2`, the length of the robots
+    /// of the paper.
+    ///
+    /// The robots only get in each other's way from the second group on: use at least eight for a
+    /// coordination problem.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `robots` is not in `1..=12`.
+    #[must_use]
+    pub fn turning(robots: usize) -> Self {
+        assert!(
+            (1..=12).contains(&robots),
+            "the turning scene has one to twelve robots"
+        );
+
+        let routes = [0.0, 4.0, 8.0].into_iter().enumerate();
+        let robots = routes
+            .flat_map(|(group, behind)| {
+                let roads = [0.0, 2.0, 4.0, 6.0].into_iter().enumerate();
+                roads.map(move |(road, late)| turning_robot(group, road, 18.0 + behind + late))
+            })
+            .take(robots)
+            .collect();
+
+        Self::scene(robots, 3.2)
+    }
+
+    /// The four-way crossing with buildings at the corners, the bounds of the paper and the given
+    /// robots.
+    fn scene(robots: Vec<Robot>, safety: f64) -> Self {
         let corner = |sx: f64, sy: f64| Block {
             min: (
                 if sx > 0.0 { 4.0 } else { -40.0 },
@@ -149,7 +194,7 @@ impl Intersection {
                 corner(1.0, -1.0),
                 corner(-1.0, -1.0)
             ],
-            safety: 1.5,
+            safety,
             parameter_bounds: [(1.0, 6.0), (0.5, 5.0)],
             time_cost: 1.0,
         }
@@ -378,6 +423,23 @@ impl Objective<Vec<f64>> for Intersection {
     }
 }
 
+/// A robot of [`Intersection::turning`] that starts and ends `far` from the centre: `group` 0 turns
+/// left, 1 turns right, 2 drives straight. It comes from the west, turned by `road` quarters
+/// counter-clockwise.
+fn turning_robot(group: usize, road: usize, far: f64) -> Robot {
+    let start = (-far, -2.0);
+    let from_west = match group {
+        0 => alloc::vec![start, (2.0, -2.0), (2.0, far)],
+        1 => alloc::vec![start, (-2.0, -2.0), (-2.0, -far)],
+        _ => alloc::vec![start, (far, -2.0)],
+    };
+    let quarter_turns = |point| (0..road).fold(point, |(x, y): Point, _| (-y, x));
+
+    Robot {
+        reference: from_west.into_iter().map(quarter_turns).collect(),
+    }
+}
+
 /// Whether trajectories `a` and `b` are closer than `safety` at time `t` or at the midpoint of
 /// the step into `t`.
 fn conflict(a: &[Point], b: &[Point], t: usize, safety: f64) -> bool {
@@ -576,6 +638,85 @@ mod tests {
         assert!((scene.evaluate(&upper) - 412.0).abs() < 1e-9);
         assert!((scene.evaluate(&low_heights) - 412.0).abs() < 1e-9);
         assert!(scene.evaluate(&bounds.lower().to_vec()) > 412.0);
+    }
+
+    /// Every robot of the turning scene stays on the right-hand lane and reaches its goal alone at
+    /// every corner of the parameter box, also where the lattice cuts the bend.
+    #[test]
+    fn turning_robots_reach_their_goals() {
+        let scene = Intersection::turning(12);
+        for (i, robot) in scene.robots.iter().enumerate() {
+            let (start, goal) = (robot.reference[0], *robot.reference.last().expect("a goal"));
+            let next = robot.reference[1];
+            let heading = unit((next.0 - start.0, next.1 - start.1));
+            assert!(
+                heading.0 * start.1 - heading.1 * start.0 < 0.0,
+                "robot {i} drives on the left"
+            );
+
+            let alone = Intersection {
+                robots: alloc::vec![robot.clone()],
+                ..scene.clone()
+            };
+            for x in [[1.0, 0.5], [1.0, 5.0], [6.0, 0.5], [6.0, 5.0]] {
+                let plan = alone.plan(&x).expect("no building in the way");
+                assert_eq!(plan[0].last(), Some(&goal), "robot {i}");
+            }
+        }
+    }
+
+    /// The parameters of every robot that are best if it were alone in `scene`, on a grid.
+    fn tuned_alone(scene: &Intersection) -> Vec<f64> {
+        let tune = |robot: &Robot| {
+            let mut alone = Intersection {
+                robots: alloc::vec![robot.clone()],
+                ..scene.clone()
+            };
+
+            (0..=50_u32)
+                .flat_map(|b| (0..=18_u32).map(move |h| (b, h)))
+                .map(|(b, h)| alloc::vec![1.0 + 0.1 * f64::from(b), 0.5 + 0.25 * f64::from(h)])
+                .map(|x| (alone.evaluate(&x), x))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, x)| x)
+                .expect("a grid")
+        };
+
+        scene.robots.iter().flat_map(tune).collect()
+    }
+
+    /// What makes the turning scene harder than the straight one: neither the coarsest lattice nor
+    /// tuning every robot alone is optimal, and the heights matter.
+    #[test]
+    fn turning_needs_coordination() {
+        let mut scene = Intersection::turning(8);
+        let bounds = scene.bounds();
+        let config = CmaConfig {
+            bounds: Some(bounds.clone()),
+            ..CmaConfig::default()
+        };
+        let outcome = CmaEs::new(bounds.center(), 1.0, config).minimize(
+            &mut scene,
+            &mut Limits::evaluations(1_000),
+            &mut (),
+            &mut SplitMix64::new(1),
+        );
+        let best = outcome.best_genome().expect("evaluated");
+        let cost = outcome.best_cost();
+        let plan = scene.plan(best).expect("feasible");
+        assert_eq!(scene.collisions(&plan), 0);
+
+        let coarsest = scene.evaluate(&bounds.upper().to_vec());
+        assert!(coarsest > 1.03 * cost, "{coarsest} vs {cost}");
+        let alone = scene.evaluate(&tuned_alone(&scene));
+        assert!(alone > 1.01 * cost, "{alone} vs {cost}");
+
+        let mut low = best.clone();
+        for height in low.iter_mut().skip(1).step_by(2) {
+            *height = 0.5;
+        }
+        let low = scene.evaluate(&low);
+        assert!(low > 1.01 * cost, "{low} vs {cost}");
     }
 
     /// Lattice resampling and roadmap structure.

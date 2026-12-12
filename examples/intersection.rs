@@ -1,5 +1,5 @@
 //! Coordinated multi-robot planning at an intersection (after Parque 2024): RADES, DE and
-//! CMA-ES search the lattice roadmap parameters of eight robots with the paper's budget of
+//! CMA-ES search the lattice roadmap parameters of eight robots, driving straight or turning, with the paper's budget of
 //! 300 evaluations, and the best plan is checked for collisions.
 //!
 //! Run with `cargo run --release --example intersection`.
@@ -8,7 +8,7 @@ use evolutionary_planning::cmaes::{CmaEs, Config as CmaConfig};
 use evolutionary_planning::de::rades::{Config as RadesConfig, Rades};
 use evolutionary_planning::de::{Config as DeConfig, De};
 use evolutionary_planning::problems::intersection::Intersection;
-use evolutionary_planning::{Limits, Outcome, SplitMix64};
+use evolutionary_planning::{Limits, Objective, Outcome, SplitMix64};
 
 /// The seeds every optimiser runs with.
 const SEEDS: core::ops::Range<u64> = 0..9;
@@ -16,14 +16,22 @@ const SEEDS: core::ops::Range<u64> = 0..9;
 /// The evaluation budget of every run: the paper's 300.
 const EVALUATIONS: u64 = 300;
 
-/// Runs the three optimisers over several seeds and prints the median and best costs.
+/// Compares the optimisers on both scenes.
 fn main() {
-    let mut scene = Intersection::crossing(8);
-    let bounds = scene.bounds();
     println!(
         "8 robots, {EVALUATIONS} evaluations per run, {} seeds",
         SEEDS.end - SEEDS.start
     );
+    compare("driving straight", Intersection::crossing(8));
+    compare("turning", Intersection::turning(8));
+}
+
+/// Runs the three optimisers over several seeds and prints the cost of the coarsest lattice and
+/// the median and best costs.
+fn compare(name: &str, mut scene: Intersection) {
+    let bounds = scene.bounds();
+    let coarsest = scene.evaluate(&bounds.upper().to_vec());
+    println!("\n{name}, coarsest lattice {coarsest:.2}");
 
     report(&mut scene, "RADES", &mut |scene, seed| {
         Rades::new(RadesConfig::default(), bounds.clone()).run(
