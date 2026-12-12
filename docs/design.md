@@ -215,6 +215,24 @@ convenience, and `ipop` (restarts with doubled λ, Auger and Hansen 2005). Box b
 handled by penalisation (63) on the repaired point when the caller asks for it. Warm start:
 `CmaEs::with_covariance` takes a mean, σ and covariance from a previous run, and `CmaEs::set_mean` moves the mean of a running one.
 
+The crate `crosscheck/` compares the evaluations to reach a cost of `1e-9` with two independent
+implementations: medians over 11 seeds (pycma: 11, 7 and 5 for the three sizes) from the same
+start, step size and population size. The rotation is around the start, so it should not change
+the counts.
+
+| Problem | n | this crate | pycma 4.6.0 | fcmaes-core 0.5.0 |
+|---|---|---|---|---|
+| sphere | 20 | 2820 | | 2832 |
+| ellipsoid, condition `1e6` | 20 | 12924 | 12948 | 12900 |
+| ellipsoid | 40 | 48180 | 48435 | 44775 |
+| ellipsoid | 80 | 196163 | 195738 | 163608 |
+| rotated ellipsoid | 80 | 194531 | | 164084 |
+| Rosenbrock | 40 | 62565 | | 58485 |
+
+pycma uses the weights of the tutorial as well. fcmaes-core has slightly different learning rates
+and another rule for the negative update, probably the reason why it is faster on the ellipsoid
+from about 40 variables on.
+
 ### Differential evolution
 
 `rand/1/bin`, `best/1/bin`, `current-to-best/1/bin`, `rand/2/bin`, with exponential crossover
@@ -426,7 +444,10 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   LeadingOnes and a circle tour with a closed-form optimum.
 - CMA-ES: λ and the sum of all weights against Figure 7 of the tutorial for
   n = 5, 10, 25, 100 (to 0.05; Table 1 exactly, see deviations); invariance under strictly monotone transforms; condition number of the
-  learned C on the ellipsoid; convergence on sphere, ellipsoid and Rosenbrock.
+  learned C on the ellipsoid; convergence on sphere, ellipsoid and Rosenbrock. Evaluation counts
+  against pycma and fcmaes-core (`task crosscheck:test`), which notice a missing rank-one,
+  rank-μ or negative update and a transposed eigenbasis, but not an error in `h_σ` or in the basis
+  of the step-size path.
 - Multi-objective: non-dominated sorting against an O(n²) reference (duplicates included);
   NSGA-II, NSGA-III and MOEA/D fronts on a constrained 12-item knapsack contain only
   brute-force Pareto-optimal points; NSGA-II and MOEA/D (Tchebycheff, with archive) find the

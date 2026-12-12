@@ -34,6 +34,7 @@ needs before it can be merged.
 | `task bench` | Benchmarks |
 | `task test:prop` | Property tests with 10000 cases (`PROPTEST_CASES`) |
 | `task fuzz:smoke` | Run every fuzz target briefly (needs nightly; `MAX_TIME=60` for longer) |
+| `task crosscheck:test` | Compare CMA-ES with independent implementations |
 | `task clean` | Remove build output (fuzz corpora and crash artifacts are kept) |
 
 ## Code style
