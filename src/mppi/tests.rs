@@ -712,3 +712,30 @@ fn variances_adapt_within_a_period() {
     mppi.tell(&[1.0, f64::INFINITY]);
     assert_eq!(mppi.sampler.deviations, [0.5e-3; 2]);
 }
+
+/// Situations in which no temperature reaches the range do not drive it to zero or infinity, and
+/// the controller still works afterwards.
+#[test]
+fn temperature_stays_usable() {
+    let mut mppi = Mppi::new(Config {
+        samples: 20,
+        persistence: 1.0,
+        ..Config::default()
+    });
+    mppi.set_weight_range(Some((5.0, 10.0)));
+    let mut rng = SplitMix64::new(24);
+    for _ in 0..3000 {
+        mppi.replan(&mut |_: &Vec<f64>| 1.0, &mut rng);
+    }
+    assert!(mppi.config().lambda >= 1e-6);
+
+    mppi.set_lambda(1.0);
+    for _ in 0..3000 {
+        mppi.ask(&mut rng);
+        let mut costs = [f64::INFINITY; 20];
+        (costs[3], costs[4]) = (0.0, 5.0);
+        mppi.tell(&costs);
+    }
+    assert!((mppi.config().lambda - 1.0).abs() < 1e-12);
+    assert!(mppi.replan(&mut quadratic(1.0), &mut rng).effective_samples > 0.0);
+}

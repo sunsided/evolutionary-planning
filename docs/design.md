@@ -332,20 +332,20 @@ LP-MPPI and CoVO-MPC.
 **Models.** `Proposal` works in the coordinates `z`, where the precisions are `1 + h/λ` with the
 eigenvalues `h ≥ 0` of `LᵀHL`, so a narrow or strongly correlated sampler does not hurt.
 
-**Which one helps.** At equal rollouts, over 20 seeds (`examples/mppi_variants.rs`, mean
+**Which one helps.** At equal rollouts, over 100 seeds (`examples/mppi_variants.rs`, mean
 closed-loop cost; settings not tuned per task):
 
 | | pendulum, 60 | 300 | obstacles, 60 | 300 |
 |---|---|---|---|---|
-| plain MPPI | 87.3 | 80.5 | 1.6 | 1.5 |
+| plain MPPI | 87.1 | 81.1 | 1.6 | 1.5 |
 | low-pass noise | 76.9 | 75.1 | 1.7 | 1.6 |
-| coloured noise | 74.0 | 73.2 | 1.6 | 1.4 |
-| annealing | 94.6 | 81.6 | 1.4 | 1.1 |
-| optimal covariance, estimated Hessian | 105.3 | 79.4 | 2.5 | 3.0 |
-| variance reduction | 81.3 | 81.3 | 4.6 | 5.4 |
-| guide particle | 119.1 | 79.2 | 2.2 | 1.5 |
-| dsMPPI | 75.0 | 74.5 | 1.3 | 1.1 |
-| CMA-ES (`trajectory`, `min_sigma = 0.5`) | 82.4 | 78.2 | 1.2 | 0.8 |
+| coloured noise | 73.6 | 73.1 | 1.6 | 1.4 |
+| annealing | 90.3 | 81.6 | 1.4 | 1.1 |
+| optimal covariance, estimated Hessian | 103.7 | 80.2 | 2.6 | 2.3 |
+| variance reduction | 81.1 | 81.2 | 4.5 | 5.4 |
+| guide particle | 118.3 | 81.3 | 2.6 | 1.5 |
+| dsMPPI | 75.6 | 74.7 | 1.3 | 1.1 |
+| CMA-ES (`trajectory`, `min_sigma = 0.5`) | 82.6 | 78.2 | 1.2 | 0.8 |
 
 Methods that fit a quadratic model need a smooth cost: on an ill-conditioned quadratic, variance
 reduction is far ahead of plain MPPI, but a collision penalty has no useful Hessian. Guides pay off where the
@@ -484,7 +484,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   deviation after the filter. Coloured noise uses the harmonics of twice the horizon, since those
   of the horizon make the first and the last step neighbours.
 - **CoVO-MPC, variance-reduced MPPI**: the Hessian is estimated by a least-squares fit to mirrored
-  pairs of rollouts. The papers' average of cost times noise made the updates diverge on a
+  pairs of rollouts. The average of cost times noise in the variance-reduction paper made the updates diverge on a
   quadratic of condition number 1000. The mean of the model-based proposal is limited to three
   deviations of the sampler; the weights stay exact. Smoothing applies to the Hessian, not to all
   sampling parameters.

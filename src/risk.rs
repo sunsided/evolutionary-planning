@@ -379,6 +379,11 @@ mod tests {
                 *loss += 2.0 * 0.3 * libm::pow(4.0, 1.0 / order);
             }
             assert_close(cvar(&moved, 0.75), bound(&losses));
+            let none = Ambiguity {
+                radius: 0.0,
+                ..ambiguity
+            };
+            assert_close(none.margin(0.75), 0.0);
         }
     }
 

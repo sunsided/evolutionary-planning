@@ -223,8 +223,8 @@ pub struct Plan {
     /// The new control sequence, `steps × controls` values, step-major, inside the bounds. It is
     /// an average of samples and has not been evaluated itself.
     pub controls: Vec<f64>,
-    /// The cheapest sequence that was evaluated in the control period, the one that
-    /// [`Plan::min_cost`] belongs to; `controls` if every rollout failed. Executing it instead of
+    /// The cheapest candidate of the control period, the one that [`Plan::min_cost`] belongs to,
+    /// not counting the rollouts that estimate the gradient of a guide or a model; `controls` if every rollout failed. Executing it instead of
     /// the average avoids averages of incompatible plans, at the price of its noise.
     pub best: Vec<f64>,
     /// The cost of the cheapest sampled rollout as returned by the objective; `+∞` if every
@@ -280,6 +280,8 @@ pub struct Mppi {
     elites: Vec<Vec<f64>>,
     /// The range of the summed relative weights that the temperature is adapted to.
     weight_range: Option<(f64, f64)>,
+    /// The temperature that the caller configured last.
+    base_lambda: f64,
     /// The weight of the old variances in the new ones, if the noise adapts to the samples.
     variance_momentum: Option<f64>,
     /// The sampled sequences before clamping: the importance weights and the average are defined
@@ -314,6 +316,7 @@ impl Mppi {
         let mut mppi = Self {
             sampler: Sampler::independent(&config.sigma, config.steps),
             corrections: alloc::vec![0.0; config.samples],
+            base_lambda: config.lambda,
             config,
             bounds,
             nominal: alloc::vec![0.0; n],
@@ -545,17 +548,32 @@ impl Mppi {
         if let Some(momentum) = self.variance_momentum {
             self.adapt_deviations(&weights, momentum);
         }
-        if let Some((low, high)) = self.weight_range {
-            if sum > high {
-                self.config.lambda *= 0.9;
-            } else if sum < low {
-                self.config.lambda *= 1.2;
-            }
+        if let Some(range) = self.weight_range {
+            let finite = costs.iter().filter(|cost| cost.is_finite()).count();
+            self.adapt_lambda(range, sum, finite);
         }
         self.smooth();
         self.clamp_nominal();
 
         1.0 / dot(&weights, &weights)
+    }
+
+    /// Moves the temperature by one step if the summed relative weights are outside `(low, high)`.
+    fn adapt_lambda(&mut self, (low, high): (f64, f64), sum: f64, finite: usize) {
+        /// How far the temperature may move from the configured one, as a factor. Equal costs
+        /// would otherwise shrink it without end.
+        const SPAN: f64 = 1e6;
+
+        let lambda = self.config.lambda;
+        let wanted = if sum > high {
+            0.9 * lambda
+        } else if sum < low && real(finite) >= low {
+            1.2 * lambda
+        } else {
+            // With fewer successful rollouts than `low`, no temperature reaches the range.
+            lambda
+        };
+        self.config.lambda = wanted.clamp(self.base_lambda / SPAN, self.base_lambda * SPAN);
     }
 
     /// Moves the variances of the noise towards those of the weighted samples around their mean,

@@ -9,7 +9,7 @@ use super::matrix::Lower;
 use super::model::Curvature;
 use super::noise::Noise;
 use super::points::{Points, fixed_points};
-use super::{Mppi, assert_square_symmetric};
+use super::{Mppi, assert_square_symmetric, real};
 
 impl Mppi {
     /// Correlates the noise between the controls of one step by the row-major `controls ×
@@ -52,6 +52,7 @@ impl Mppi {
     /// Panics unless `lambda` is finite and positive.
     pub fn set_lambda(&mut self, lambda: f64) {
         self.config.lambda = lambda;
+        self.base_lambda = lambda;
         self.config.validate();
         self.asked = false;
     }
@@ -165,12 +166,19 @@ impl Mppi {
     /// [`Config::persistence`](super::Config::persistence) `1` there is none, and only the
     /// averaging adapts.
     ///
+    /// The temperature stays within a factor of a million of the configured one, and does not grow
+    /// when too few rollouts succeed to reach the range.
+    ///
     /// # Panics
     ///
-    /// Panics unless `range` satisfies `1 ≤ low ≤ high`.
+    /// Panics unless `range` satisfies `1 ≤ low ≤ high` and `low` is at most
+    /// [`Config::samples`](super::Config::samples).
     pub fn set_weight_range(&mut self, range: Option<(f64, f64)>) {
         if let Some((low, high)) = range {
-            assert!(1.0 <= low && low <= high, "the range must be in order");
+            assert!(
+                1.0 <= low && low <= high && low <= real(self.config.samples),
+                "the range must be in order and reachable"
+            );
         }
         self.weight_range = range;
     }

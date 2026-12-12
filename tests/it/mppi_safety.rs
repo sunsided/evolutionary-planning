@@ -3,6 +3,7 @@
 use evolutionary_planning::barrier::{Repair, violation};
 use evolutionary_planning::mppi::{Config, Mppi};
 use evolutionary_planning::risk::{self, Ambiguity, Penalty, RiskAverse};
+use evolutionary_planning::trajectory::{Config as CmaConfig, OnlineOptimizer};
 use evolutionary_planning::{Objective, SplitMix64, uniform};
 
 /// The seeds of every comparison.
@@ -97,9 +98,9 @@ fn repair_reduces_exits_from_the_safe_set() {
     );
 }
 
-/// The smallest distance to a cliff at `1` of a plan towards a target at `0.95`, planned with
-/// losses for falling off it in random wind.
-fn clearance(config: risk::Config) -> f64 {
+/// The final distance to a cliff at `1`, where gusts have added up, of a plan towards a target at `0.95`, planned by MPPI
+/// or by CMA-ES with 6000 evaluations and losses for falling off it in random wind.
+fn clearance(config: risk::Config, cma: bool) -> f64 {
     let start = (0.0, 0.0);
     let cost = |plan: &Vec<f64>| -> f64 {
         let distances = clearances(start, plan);
@@ -117,6 +118,17 @@ fn clearance(config: risk::Config) -> f64 {
         losses.extend(clearances(start, &gusty).iter().map(|h| -h));
     };
     let mut objective = RiskAverse::new(config, cost, losses, 5);
+    let last = |plan: &[f64]| clearances(start, plan)[plan.len()];
+    if cma {
+        let mut planner = OnlineOptimizer::new(CmaConfig {
+            steps: 15,
+            evaluations: 6000,
+            ..CmaConfig::default()
+        });
+        let replan = planner.replan(&mut objective, None, &mut SplitMix64::new(6));
+        return last(&replan.controls);
+    }
+
     let mut controller = Mppi::new(Config {
         steps: 15,
         sigma: vec![2.0],
@@ -136,13 +148,11 @@ fn clearance(config: risk::Config) -> f64 {
         controller.tell(&costs);
     }
 
-    clearances(start, controller.nominal())
-        .into_iter()
-        .fold(f64::INFINITY, f64::min)
+    last(controller.nominal())
 }
 
 /// Rare wind does not show in the undisturbed cost. The risk of the worst outcomes keeps the
-/// plan further from the cliff, and an ambiguity margin further still.
+/// plan further from the cliff, and an ambiguity margin further still, whatever the optimiser.
 #[test]
 fn risk_keeps_a_distance_from_rare_disasters() {
     let config = |weight, radius| risk::Config {
@@ -156,10 +166,18 @@ fn risk_keeps_a_distance_from_rare_disasters() {
         penalty: Penalty::Hinge { limit: 0.0, weight },
         ..risk::Config::default()
     };
-    let neutral = clearance(config(0.0, 0.0));
-    let averse = clearance(config(20.0, 0.0));
-    let robust = clearance(config(20.0, 0.01));
+    for cma in [false, true] {
+        let neutral = clearance(config(0.0, 0.0), cma);
+        let averse = clearance(config(20.0, 0.0), cma);
+        let robust = clearance(config(20.0, 0.01), cma);
 
-    assert!(averse > neutral + 0.05, "{averse} vs {neutral}");
-    assert!(robust > averse + 0.05, "{robust} vs {averse}");
+        assert!(
+            averse > neutral + 0.05,
+            "{averse} vs {neutral}, CMA-ES: {cma}"
+        );
+        assert!(
+            robust > averse + 0.05,
+            "{robust} vs {averse}, CMA-ES: {cma}"
+        );
+    }
 }
