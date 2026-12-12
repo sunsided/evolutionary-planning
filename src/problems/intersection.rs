@@ -148,7 +148,7 @@ impl Intersection {
     /// of the paper.
     ///
     /// The robots only get in each other's way from the second group on: use at least eight for a
-    /// coordination problem.
+    /// coordination problem. A scene with fewer robots has the first ones of the full scene.
     ///
     /// # Panics
     ///
@@ -640,20 +640,44 @@ mod tests {
         assert!(scene.evaluate(&bounds.lower().to_vec()) > 412.0);
     }
 
-    /// Every robot of the turning scene stays on the right-hand lane and reaches its goal alone at
-    /// every corner of the parameter box, also where the lattice cuts the bend.
+    /// The turning scene has four robots that turn left, then four that turn right, then four that
+    /// drive straight. All enter and leave on the right-hand lane, and a smaller scene is the
+    /// beginning of the full one.
+    #[test]
+    fn turning_robots_take_their_routes() {
+        let scene = Intersection::turning(12);
+        let cross = |a: Point, b: Point| a.0 * b.1 - a.1 * b.0;
+        let heading = |from: Point, to: Point| unit((to.0 - from.0, to.1 - from.1));
+
+        for (i, robot) in scene.robots.iter().enumerate() {
+            let path = &robot.reference;
+            let last = path.len() - 1;
+            let (entering, leaving) = (
+                heading(path[0], path[1]),
+                heading(path[last - 1], path[last]),
+            );
+
+            // The y axis points up, so a positive cross product is a turn to the left.
+            let turn = [1.0, -1.0, 0.0][i / 4];
+            assert!((cross(entering, leaving) - turn).abs() < 1e-9, "robot {i}");
+            for (direction, point) in [(entering, path[0]), (leaving, path[last])] {
+                // The centre of the road is 2 units to the left.
+                assert!((cross(direction, point) + 2.0).abs() < 1e-9, "robot {i}");
+            }
+        }
+
+        for n in 1..=12 {
+            assert_eq!(Intersection::turning(n).robots, scene.robots[..n]);
+        }
+    }
+
+    /// Every robot of the turning scene reaches its goal alone at every corner of the parameter box,
+    /// also where the lattice cuts the bend.
     #[test]
     fn turning_robots_reach_their_goals() {
         let scene = Intersection::turning(12);
         for (i, robot) in scene.robots.iter().enumerate() {
-            let (start, goal) = (robot.reference[0], *robot.reference.last().expect("a goal"));
-            let next = robot.reference[1];
-            let heading = unit((next.0 - start.0, next.1 - start.1));
-            assert!(
-                heading.0 * start.1 - heading.1 * start.0 < 0.0,
-                "robot {i} drives on the left"
-            );
-
+            let goal = *robot.reference.last().expect("a goal");
             let alone = Intersection {
                 robots: alloc::vec![robot.clone()],
                 ..scene.clone()
