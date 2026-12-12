@@ -63,6 +63,7 @@ use alloc::vec::Vec;
 
 use rand_core::Rng;
 
+use crate::barrier::{Repair, Repaired};
 use crate::operators::real::Bounds;
 use crate::trajectory::shift_controls;
 use crate::{Objective, ranking, sanitize, standard_normal};
@@ -764,6 +765,21 @@ impl Mppi {
         self.stale = true;
 
         plan
+    }
+
+    /// Repairs the current plan where it misses a constraint, typically a
+    /// [barrier condition](crate::barrier) after a [`Mppi::replan`]; execute the first control of
+    /// [`Mppi::nominal`] afterwards, not of the returned [`Plan`]. The repaired plan is also where
+    /// the next period starts. Candidates already asked for are discarded.
+    ///
+    /// `violation` rolls the plan out from the current state and returns zero if it is fine.
+    pub fn repair<O>(&mut self, repair: &Repair, violation: &mut O) -> Repaired
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+    {
+        self.asked = false;
+
+        repair.apply(&mut self.nominal, self.bounds.as_ref(), violation)
     }
 
     /// Moves the plan to the end of the best guide particle and fits the noise to its path.

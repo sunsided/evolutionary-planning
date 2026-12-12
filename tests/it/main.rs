@@ -4,6 +4,7 @@
 
 mod chains;
 mod determinism;
+mod mppi_safety;
 mod mppi_variants;
 mod pareto;
 mod ranges;

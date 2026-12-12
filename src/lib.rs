@@ -51,6 +51,7 @@
 
 extern crate alloc;
 
+pub mod barrier;
 pub mod budget;
 pub mod cmaes;
 pub mod cost;
@@ -76,6 +77,7 @@ pub mod pareto;
 pub mod problems;
 pub mod programmer;
 pub mod rhea;
+pub mod risk;
 pub mod rng;
 #[cfg(feature = "sas-plus")]
 pub mod sas;
