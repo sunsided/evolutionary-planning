@@ -70,7 +70,12 @@ use crate::{Objective, sanitize, standard_normal};
 use self::matrix::Lower;
 use self::sampler::Sampler;
 
+pub use self::annealing::Annealing;
+pub use self::noise::Noise;
+
+mod annealing;
 pub(crate) mod matrix;
+mod noise;
 mod sampler;
 
 /// Parameters of an [`Mppi`] controller.
@@ -82,7 +87,7 @@ pub struct Config {
     /// length is the number of controls per step.
     pub sigma: Vec<f64>,
     /// Rollouts per update, at least `1`: exactly the number of objective evaluations of one
-    /// [`Mppi::replan`].
+    /// [`Mppi::replan`], unless an option adds updates ([`Mppi::set_annealing`]).
     pub samples: usize,
     /// The temperature `λ > 0`, in units of the cost. Small values follow the cheapest
     /// samples, large values average over many; tune it with [`Plan::effective_samples`].
@@ -220,6 +225,10 @@ pub struct Mppi {
     reference: Option<Vec<f64>>,
     /// The distribution of the perturbations.
     sampler: Sampler,
+    /// The updates of one control period.
+    annealing: Annealing,
+    /// The number of updates since the period began, at most the last stage.
+    stage: usize,
     /// The sampled sequences before clamping: the importance weights and the average are defined
     /// on these.
     samples: Vec<Vec<f64>>,
@@ -256,6 +265,8 @@ impl Mppi {
             bounds,
             nominal: alloc::vec![0.0; n],
             reference: None,
+            annealing: Annealing::NONE,
+            stage: 0,
             samples: empty.clone(),
             candidates: empty,
             executed: Vec::new(),
@@ -308,6 +319,32 @@ impl Mppi {
     pub fn set_lambda(&mut self, lambda: f64) {
         self.config.lambda = lambda;
         self.config.validate();
+        self.asked = false;
+    }
+
+    /// Correlates the noise over time. Only the sampling changes: control effort is still priced
+    /// by [`Config::sigma`] at every step on its own.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter of `noise` is out of its documented range.
+    pub fn set_noise(&mut self, noise: Noise) {
+        self.sampler.time = noise.factor(self.config.steps);
+        self.asked = false;
+    }
+
+    /// Splits every control period into updates with shrinking noise. A [`Mppi::replan`] then
+    /// takes [`Annealing::stages`] × [`Config::samples`] evaluations. With [`Mppi::ask`] and
+    /// [`Mppi::tell`], repeat the pair once per stage before [`Mppi::advance`]; updates beyond
+    /// the last stage keep its noise.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter of `annealing` is out of its documented range.
+    pub fn set_annealing(&mut self, annealing: Annealing) {
+        annealing.validate();
+        self.annealing = annealing;
+        self.stage = 0;
         self.asked = false;
     }
 
@@ -382,6 +419,7 @@ impl Mppi {
         self.nominal = controls;
         self.clamp_nominal();
         self.asked = false;
+        self.stage = 0;
         self.stale = false;
     }
 
@@ -413,12 +451,14 @@ impl Mppi {
             .as_ref()
             .map(|reference| shift_controls(reference, per_step));
         self.asked = false;
+        self.stage = 0;
         self.stale = false;
     }
 
     /// Samples [`Config::samples`] control sequences to roll out from the current state. They
     /// are independent, so their costs can be computed in any order or in parallel.
     pub fn ask<R: Rng + ?Sized>(&mut self, rng: &mut R) -> &[Vec<f64>] {
+        self.sampler.scales = self.annealing.scales(self.stage, self.config.steps);
         let around_plan = self.config.plan_samples();
         let effort = self.effort_gradient(&self.nominal);
         // The plan in the coordinates of the noise: `û = L y`.
@@ -466,6 +506,7 @@ impl Mppi {
         assert!(self.asked, "tell without ask");
         assert_eq!(costs.len(), self.samples.len(), "one cost per candidate");
         self.asked = false;
+        self.stage = (self.stage + 1).min(self.annealing.stages - 1);
 
         let costs: Vec<f64> = costs.iter().map(|&c| sanitize(c)).collect();
         let effective_samples = self.weights(&costs).map_or(0.0, |weights| {
@@ -485,8 +526,8 @@ impl Mppi {
     }
 
     /// Plans one control period: shifts the previous plan by one step, if there is one, and
-    /// updates it with exactly [`Config::samples`] evaluations of `objective`, which rolls a
-    /// control sequence out from the current state.
+    /// updates it with exactly [`Config::samples`] evaluations of `objective` per
+    /// [stage](Mppi::set_annealing), which rolls a control sequence out from the current state.
     pub fn replan<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
     where
         O: Objective<Vec<f64>> + ?Sized,
@@ -496,15 +537,32 @@ impl Mppi {
             self.advance();
         }
 
+        self.stage = 0;
+        let mut min_cost = f64::INFINITY;
+        for _ in 1..self.annealing.stages {
+            min_cost = min_cost.min(self.update(objective, rng).min_cost);
+        }
+
+        let mut plan = self.update(objective, rng);
+        plan.min_cost = plan.min_cost.min(min_cost);
+        self.stale = true;
+
+        plan
+    }
+
+    /// One [`Mppi::ask`] and [`Mppi::tell`].
+    fn update<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+        R: Rng + ?Sized,
+    {
         let costs: Vec<f64> = self
             .ask(rng)
             .iter()
             .map(|candidate| objective.evaluate(candidate))
             .collect();
-        let plan = self.tell(&costs);
-        self.stale = true;
 
-        plan
+        self.tell(&costs)
     }
 
     /// The normalised importance weights of the samples, or `None` if every cost is `+∞`.
@@ -666,6 +724,15 @@ fn softmin(costs: &[f64], lambda: f64) -> Option<(Vec<f64>, f64)> {
     }
 
     Some((weights, sum))
+}
+
+/// A count or an index as a real.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "steps, stages, samples and frequency bands are far below 2^52"
+)]
+fn real(count: usize) -> f64 {
+    count as f64
 }
 
 /// The scalar product of two vectors of equal length.

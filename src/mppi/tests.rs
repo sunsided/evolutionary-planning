@@ -233,12 +233,12 @@ fn smoothing_keeps_parabolas() {
 }
 
 /// The closed-loop trajectory of a point mass driven to a target that jumps halfway; returns
-/// the executed controls and the final state.
-fn closed_loop(config: Config) -> (Vec<f64>, (f64, f64)) {
-    let mut mppi = Mppi::new(config);
+/// the executed controls, the final state and the cost along the way.
+fn closed_loop(mut mppi: Mppi) -> (Vec<f64>, (f64, f64), f64) {
     let mut rng = SplitMix64::new(7);
     let mut state = (0.0, 0.0);
     let mut executed = Vec::new();
+    let mut total = 0.0;
     for period in 0..200 {
         let target = if period < 100 { 1.0 } else { -1.0 };
         let mut rollout = |u: &Vec<f64>| {
@@ -254,10 +254,16 @@ fn closed_loop(config: Config) -> (Vec<f64>, (f64, f64)) {
         let a = mppi.replan(&mut rollout, &mut rng).first()[0];
         state.1 += 0.1 * a;
         state.0 += 0.1 * state.1;
+        total += (state.0 - target) * (state.0 - target) + 0.1 * state.1 * state.1;
         executed.push(a);
     }
 
-    (executed, state)
+    (executed, state, total)
+}
+
+/// The summed changes of consecutive controls.
+fn chatter(controls: &[f64]) -> f64 {
+    controls.windows(2).map(|w| (w[1] - w[0]).abs()).sum()
 }
 
 /// The controller reaches a moved target, and smoothing reduces the chattering of the executed
@@ -269,13 +275,11 @@ fn closed_loop_follows_a_moving_target() {
         lambda: 0.05,
         ..Config::default()
     };
-    let chatter =
-        |controls: &[f64]| -> f64 { controls.windows(2).map(|w| (w[1] - w[0]).abs()).sum() };
-    let (raw, raw_state) = closed_loop(config.clone());
-    let (smooth, smooth_state) = closed_loop(Config {
+    let (raw, raw_state, _) = closed_loop(Mppi::new(config.clone()));
+    let (smooth, smooth_state, _) = closed_loop(Mppi::new(Config {
         smoothing: 4,
         ..config
-    });
+    }));
 
     for (x, v) in [raw_state, smooth_state] {
         assert!((x + 1.0).abs() < 0.1 && v.abs() < 0.2, "{x} {v}");
@@ -422,4 +426,70 @@ fn reference_moves_with_the_plan() {
     assert_eq!(mppi.reference, Some(alloc::vec![2.0, 3.0, 3.0]));
     mppi.reset();
     assert_eq!(mppi.reference, None);
+}
+
+/// Smooth noise reduces the chattering without costing anything in closed loop.
+#[test]
+fn smooth_noise_reduces_chattering() {
+    let run = |noise: Noise| {
+        let mut mppi = Mppi::new(Config {
+            sigma: alloc::vec![1.0],
+            lambda: 0.05,
+            ..Config::default()
+        });
+        mppi.set_noise(noise);
+        let (executed, _, cost) = closed_loop(mppi);
+        (chatter(&executed), cost)
+    };
+    let (white, white_cost) = run(Noise::White);
+    for noise in [
+        Noise::LowPass {
+            cutoff: 0.2,
+            order: 2,
+        },
+        Noise::Colored { exponent: 2.0 },
+    ] {
+        let (smooth, cost) = run(noise);
+        assert!(smooth < 0.9 * white, "{noise:?}: {smooth} vs {white}");
+        assert!(cost < white_cost, "{noise:?}: {cost} vs {white_cost}");
+    }
+}
+
+/// `replan` takes one batch per stage, equals the loop written with `ask` and `tell`, and a new
+/// period starts with the wide noise again.
+#[test]
+fn annealed_replan_is_ask_and_tell_per_stage() {
+    let annealing = Annealing::default();
+    let config = Config {
+        steps: 3,
+        samples: 10,
+        ..Config::default()
+    };
+    let mut whole = Mppi::new(config.clone());
+    whole.set_annealing(annealing);
+    let mut by_hand = whole.clone();
+    let (mut rng, mut hand_rng) = (SplitMix64::new(3), SplitMix64::new(3));
+
+    for _ in 0..3 {
+        let mut evaluations = 0;
+        let plan = whole.replan(
+            &mut |u: &Vec<f64>| {
+                evaluations += 1;
+                quadratic(1.0)(u)
+            },
+            &mut rng,
+        );
+        assert_eq!(evaluations, annealing.stages * config.samples);
+
+        for _ in 0..annealing.stages {
+            let costs: Vec<f64> = by_hand
+                .ask(&mut hand_rng)
+                .iter()
+                .map(quadratic(1.0))
+                .collect();
+            by_hand.tell(&costs);
+        }
+        assert_eq!(plan.controls, by_hand.nominal());
+        by_hand.advance();
+    }
 }

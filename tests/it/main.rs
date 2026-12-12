@@ -4,6 +4,7 @@
 
 mod chains;
 mod determinism;
+mod mppi_variants;
 mod pareto;
 mod ranges;
 mod stl_constrained;
