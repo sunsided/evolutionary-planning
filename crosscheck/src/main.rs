@@ -1,8 +1,9 @@
-//! Compares [`evolutionary_planning::cmaes`] with the independent implementation in fcmaes-core:
+//! Compares [`evolutionary_planning::cmaes`] and [`evolutionary_planning::cr_fm_nes`] with the
+//! independent implementations in fcmaes-core:
 //! how many evaluations does each need to reach a target cost, from the same start, with the same
 //! step size and population size?
 //!
-//! The two are different variants, so their runs differ sample by sample and only the number of
+//! The two CMA-ES are different variants, so their runs differ sample by sample and only the number of
 //! evaluations is comparable. This crate follows Hansen's tutorial with negative recombination
 //! weights; fcmaes-core uses slightly different learning rates and another rule for its negative
 //! update. Where they disagree, the tutorial decides, not fcmaes-core.
@@ -10,17 +11,29 @@
 //! The tests also compare with medians recorded from pycma, Hansen's own implementation, which uses
 //! the weights of the tutorial like this crate and should therefore agree much more closely.
 //!
-//! `cargo run --release` prints the table of `docs/design.md`; the tests check a part of it.
+//! Both CR-FM-NES follow the same paper and differ only in their random numbers.
+//!
+//! `cargo run --release` prints the tables of `docs/design.md`; the tests check a part of it.
 
 use std::thread;
 
 use evolutionary_planning::cmaes::{CmaEs, Config, Parameters};
+use evolutionary_planning::cr_fm_nes::{self, CrFmNes};
 use evolutionary_planning::problems::single::{ellipsoid, rosenbrock, sphere};
 use evolutionary_planning::{SplitMix64, standard_normal};
-use fcmaes_core::{Cmaes, CmaesParams, Fitness};
+use fcmaes_core::{Cmaes, CmaesParams, Crfmnes, CrfmnesParams, Fitness};
 
 /// The cost that counts as solved.
 const TARGET: f64 = 1e-9;
+
+/// The evaluations after which a run counts as failed.
+const LIMIT: usize = 1_000_000;
+
+/// The median is over this many seeds.
+const RUNS: u64 = 11;
+
+/// One run with a seed: the evaluations until [`TARGET`] is reached, if it is.
+type Solver = fn(&Problem, u64) -> Option<usize>;
 
 /// A cost function that several threads can call.
 type Cost = Box<dyn Fn(&[f64]) -> f64 + Sync>;
@@ -102,7 +115,7 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// The evaluations until a whole generation is told whose best cost is at most [`TARGET`], or
-/// `None` if the optimiser stops before. `step` runs one generation with the given cost function
+/// `None` if the optimiser stops before or needs more than [`LIMIT`]. `step` runs one generation with the given cost function
 /// and returns its costs and whether the optimiser stopped.
 fn evaluations(mut step: impl FnMut() -> (Vec<f64>, bool)) -> Option<usize> {
     let mut count = 0;
@@ -112,14 +125,14 @@ fn evaluations(mut step: impl FnMut() -> (Vec<f64>, bool)) -> Option<usize> {
         if costs.iter().any(|&cost| cost <= TARGET) {
             return Some(count);
         }
-        if stopped {
+        if stopped || count > LIMIT {
             return None;
         }
     }
 }
 
-/// One run of this crate.
-fn ours(problem: &Problem, seed: u64) -> Option<usize> {
+/// One run of the CMA-ES of this crate.
+fn our_cmaes(problem: &Problem, seed: u64) -> Option<usize> {
     let start = vec![problem.start; problem.dimension];
     let mut cma = CmaEs::new(start, 0.5, Config::default());
     let mut rng = SplitMix64::new(seed);
@@ -132,8 +145,8 @@ fn ours(problem: &Problem, seed: u64) -> Option<usize> {
     })
 }
 
-/// One run of fcmaes-core with the population size of this crate.
-fn theirs(problem: &Problem, seed: u64) -> Option<usize> {
+/// One run of the CMA-ES of fcmaes-core with the population size of this crate.
+fn their_cmaes(problem: &Problem, seed: u64) -> Option<usize> {
     let start = vec![problem.start; problem.dimension];
     let population = Parameters::default_lambda(problem.dimension);
     let params = CmaesParams {
@@ -154,10 +167,44 @@ fn theirs(problem: &Problem, seed: u64) -> Option<usize> {
     })
 }
 
-/// Runs `solver` on `problem` with the seeds `0..runs`, each in a thread of its own.
-fn summarise(solver: fn(&Problem, u64) -> Option<usize>, problem: &Problem, runs: u64) -> Summary {
+/// One run of the CR-FM-NES of this crate.
+fn our_nes(problem: &Problem, seed: u64) -> Option<usize> {
+    let start = vec![problem.start; problem.dimension];
+    let mut nes = CrFmNes::new(start, 0.5, cr_fm_nes::Config::default());
+    let mut rng = SplitMix64::new(seed);
+
+    evaluations(|| {
+        let candidates = nes.ask(&mut rng);
+        let costs: Vec<f64> = candidates.iter().map(|x| (problem.cost)(x)).collect();
+        let stopped = nes.tell(&costs).is_some();
+        (costs, stopped)
+    })
+}
+
+/// One run of the CR-FM-NES of fcmaes-core with the population size of this crate.
+fn their_nes(problem: &Problem, seed: u64) -> Option<usize> {
+    let start = vec![problem.start; problem.dimension];
+    let population = Parameters::default_lambda(problem.dimension).next_multiple_of(2);
+    let params = CrfmnesParams {
+        popsize: i32::try_from(population).expect("a small population"),
+        seed,
+        ..CrfmnesParams::default()
+    };
+    let unbounded = Fitness::new(problem.dimension, 1, vec![], vec![]);
+    let mut nes = Crfmnes::new(unbounded, &start, 0.5, &params);
+
+    evaluations(|| {
+        let candidates = nes.ask_pop();
+        let costs: Vec<f64> = candidates.iter().map(|x| (problem.cost)(x)).collect();
+        let stopped = nes.tell_pop(&costs) != 0;
+        (costs, stopped)
+    })
+}
+
+/// Runs `solver` on `problem` with [`RUNS`] seeds, each in a thread of its own.
+fn summarise(solver: Solver, problem: &Problem) -> Summary {
     let mut counts: Vec<usize> = thread::scope(|scope| {
-        let runs: Vec<_> = (0..runs)
+        let runs: Vec<_> = (0..RUNS)
             .map(|seed| scope.spawn(move || solver(problem, seed)))
             .collect();
         runs.into_iter()
@@ -175,16 +222,21 @@ fn summarise(solver: fn(&Problem, u64) -> Option<usize>, problem: &Problem, runs
     }
 }
 
-/// Prints the comparison as a Markdown table.
-fn main() {
-    const RUNS: u64 = 11;
-
+/// Prints the comparison of two solvers as a Markdown table.
+fn print_table(ours: Solver, theirs: Solver, dimensions: &[usize]) {
     println!("| Problem | n | Evaluations | fcmaes-core | Ratio | Solved | fcmaes-core |");
     println!("|---|---|---|---|---|---|---|");
-    for dimension in [5, 10, 20, 40, 80] {
+    for &dimension in dimensions {
         for problem in problems(dimension) {
-            let a = summarise(ours, &problem, RUNS);
-            let b = summarise(theirs, &problem, RUNS);
+            let a = summarise(ours, &problem);
+            let b = summarise(theirs, &problem);
+            if a.solved + b.solved == 0 {
+                println!(
+                    "| {} | {dimension} | | | | 0/{RUNS} | 0/{RUNS} |",
+                    problem.name
+                );
+                continue;
+            }
             println!(
                 "| {} | {dimension} | {} | {} | {:.2} | {}/{RUNS} | {}/{RUNS} |",
                 problem.name,
@@ -198,12 +250,17 @@ fn main() {
     }
 }
 
+/// Prints both comparisons.
+fn main() {
+    println!("CR-FM-NES\n");
+    print_table(our_nes, their_nes, &[5, 10, 20, 40, 80, 200]);
+    println!("\nCMA-ES\n");
+    print_table(our_cmaes, their_cmaes, &[5, 10, 20, 40, 80]);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The seeds per problem.
-    const RUNS: u64 = 11;
 
     /// Both implementations solve every problem at about the same speed; the two variants differ
     /// by up to 10 % in these dimensions, the rest is the noise of the median.
@@ -211,8 +268,8 @@ mod tests {
     fn as_fast_as_fcmaes() {
         for dimension in [10, 20] {
             for problem in problems(dimension) {
-                let a = summarise(ours, &problem, RUNS);
-                let b = summarise(theirs, &problem, RUNS);
+                let a = summarise(our_cmaes, &problem);
+                let b = summarise(their_cmaes, &problem);
                 let ratio = a.median / b.median;
                 let name = problem.name;
 
@@ -226,6 +283,32 @@ mod tests {
         }
     }
 
+    /// Two implementations of the same CR-FM-NES need the same evaluations up to the noise of the
+    /// median, and neither solves the rotated ellipsoid, whose directions are out of reach for the
+    /// restricted covariance.
+    #[test]
+    fn cr_fm_nes_agrees_with_fcmaes() {
+        for dimension in [20, 80] {
+            let [sphere, ellipsoid, _, rosenbrock] = problems(dimension);
+            for problem in [sphere, ellipsoid, rosenbrock] {
+                let a = summarise(our_nes, &problem);
+                let b = summarise(their_nes, &problem);
+                let ratio = a.median / b.median;
+                let name = problem.name;
+
+                assert!(a.solved >= 10, "{name}, n = {dimension}: {a:?}");
+                assert!(
+                    (0.9..1.1).contains(&ratio),
+                    "{name}, n = {dimension}: {a:?} vs {b:?}"
+                );
+            }
+        }
+
+        let [_, _, rotated, _] = problems(5);
+        assert_eq!(summarise(our_nes, &rotated).solved, 0);
+        assert_eq!(summarise(their_nes, &rotated).solved, 0);
+    }
+
     /// The median evaluations on the ellipsoid agree with those of pycma 4.6.0 with the same
     /// start, step size, population size and target, over 11 seeds for `n = 20` and 7 for
     /// `n = 40`. The same medians hold for the rotated one, see [`problems`].
@@ -234,7 +317,7 @@ mod tests {
         for (dimension, expected) in [(20, 12_948.0), (40, 48_435.0)] {
             let [_, ellipsoid, rotated, _] = problems(dimension);
             for problem in [ellipsoid, rotated] {
-                let summary = summarise(ours, &problem, RUNS);
+                let summary = summarise(our_cmaes, &problem);
                 let ratio = summary.median / expected;
 
                 assert!(

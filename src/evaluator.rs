@@ -3,7 +3,11 @@
 
 use alloc::vec::Vec;
 
+use crate::operators::real::Bounds;
 use crate::{Budget, Event, Individual, Objective, Observer, Stats, Stop, sanitize};
+
+/// Evaluated candidates of one generation (repaired points with their objective values).
+pub(crate) type Population = Vec<Individual<Vec<f64>>>;
 
 /// The result of a single-objective run.
 #[derive(Debug, Clone, PartialEq)]
@@ -136,5 +140,49 @@ where
             stats: self.stats,
             stop,
         }
+    }
+}
+
+impl<O, B, Obs> Evaluator<'_, Vec<f64>, O, B, Obs>
+where
+    O: Objective<Vec<f64>> + ?Sized,
+    B: Budget<Stats> + ?Sized,
+    Obs: Observer + ?Sized,
+{
+    /// Evaluates one generation of an evolution strategy at the closest points in `bounds`.
+    ///
+    /// Returns the costs for ranking, to which `penalty` times the squared distance to the box is
+    /// added, and the evaluated points with their true costs; `None` if the budget ran out.
+    pub(crate) fn generation(
+        &mut self,
+        candidates: &[Vec<f64>],
+        bounds: Option<&Bounds>,
+        penalty: f64,
+    ) -> Option<(Vec<f64>, Population)> {
+        let mut ranks = Vec::with_capacity(candidates.len());
+        let mut population = Vec::with_capacity(candidates.len());
+        for x in candidates {
+            let mut repaired = x.clone();
+            if let Some(bounds) = bounds {
+                bounds.clamp(&mut repaired);
+            }
+            let distance: f64 = x
+                .iter()
+                .zip(&repaired)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+
+            let individual = self.individual(repaired)?;
+            // Not for a distance of zero, which an infinite penalty would turn into NaN.
+            let extra = if distance > 0.0 {
+                penalty * distance
+            } else {
+                0.0
+            };
+            ranks.push(individual.cost + extra);
+            population.push(individual);
+        }
+
+        Some((ranks, population))
     }
 }

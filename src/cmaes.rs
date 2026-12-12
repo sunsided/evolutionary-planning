@@ -33,7 +33,7 @@
 
 pub(crate) mod eigen;
 mod params;
-mod termination;
+pub(crate) mod termination;
 
 use alloc::vec::Vec;
 
@@ -43,15 +43,10 @@ pub use params::Parameters;
 use termination::History;
 pub use termination::Termination;
 
-use crate::evaluator::Evaluator;
+use crate::evaluator::{Evaluator, Population};
 use crate::operators::real::Bounds;
 use crate::rng::{standard_normal, uniform};
-use crate::{
-    Budget, Event, Individual, Objective, Observer, Outcome, Stats, Stop, ranking, sanitize,
-};
-
-/// Evaluated candidates of one generation (repaired points with their objective values).
-type Population = Vec<Individual<Vec<f64>>>;
+use crate::{Budget, Event, Objective, Observer, Outcome, Stats, Stop, ranking, sanitize};
 
 /// User-settable options of a [`CmaEs`] run; everything else follows Table 1.
 #[derive(Debug, Clone, PartialEq)]
@@ -595,33 +590,9 @@ impl CmaEs {
         Obs: Observer + ?Sized,
         R: Rng + ?Sized,
     {
-        let candidates = self.ask(rng).to_vec();
-        let mut ranks = Vec::with_capacity(candidates.len());
-        let mut population = Vec::with_capacity(candidates.len());
-        for x in candidates {
-            let (repaired, penalty) = match &self.config.bounds {
-                Some(bounds) => {
-                    let mut repaired = x.clone();
-                    bounds.clamp(&mut repaired);
-                    let distance: f64 = x
-                        .iter()
-                        .zip(&repaired)
-                        .map(|(a, b)| (a - b) * (a - b))
-                        .sum();
-                    (repaired, self.config.penalty * distance)
-                }
-                None => (x, 0.0),
-            };
+        self.ask(rng);
 
-            let cost = evaluator.evaluate(&repaired)?;
-            ranks.push(cost + penalty);
-            population.push(Individual {
-                genome: repaired,
-                cost,
-            });
-        }
-
-        Some((ranks, population))
+        evaluator.generation(&self.x, self.config.bounds.as_ref(), self.config.penalty)
     }
 }
 

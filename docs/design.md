@@ -16,6 +16,7 @@ In scope, grouped by family:
   GLEAM's ring-structured diffusion model; random-mutation hill climbing (RMHC);
   (μ/ρ,λ)- and (μ/ρ+λ)-evolution strategies (ES) with self-adaptation and the (1+1)-ES with
   the 1/5th success rule; CMA-ES exactly as in Hansen's tutorial, with IPOP restarts;
+  CR-FM-NES for many variables;
   differential evolution (DE) with Latin hypercube initialisation, a warm-start library and
   the rank-based archive variant RADES.
 - **Memetic.** Local searchers (RMHC, Rosenbrock's rotating-coordinate method) applied to
@@ -101,7 +102,7 @@ part in the best-so-far bookkeeping, so no evaluation is wasted for the returned
 graph TD
     core[rng, cost, budget, observer]
     ops[operators: selection, real, binary, permutation, sequence, chain]
-    single[ga, diffusion, hill_climb, es, cmaes, de]
+    single[ga, diffusion, hill_climb, es, cmaes, cr_fm_nes, de]
     memetic[memetic: local search, HyGLEAM adaptation]
     multi[pareto, nsga2, nsga3, moead]
     qd[map_elites]
@@ -232,6 +233,47 @@ the counts.
 pycma uses the weights of the tutorial as well. fcmaes-core has slightly different learning rates
 and another rule for the negative update, probably the reason why it is faster on the ellipsoid
 from about 40 variables on.
+
+### CR-FM-NES
+
+Algorithm 1 of Nomura and Ono (2022, arXiv:2201.11422): mirrored samples, the covariance
+`σ² D (I + v vᵀ) D`, natural gradients of `v` and `D` with the corrected `H` of the paper's
+appendix, weights by distance while the mean moves, and three learning rates of `σ`. Steps 3 to 5 of
+the gradient are linear, so they run once on the weighted sum over the samples. What the paper
+takes from FM-NES and DX-NES-IC (the rates of `σ` and the scale of the distance weights) follows
+fcmaes-core.
+
+Evaluations to reach `1e-9` from the same start as above, medians over 11 seeds:
+
+| Problem | n | this crate | fcmaes-core 0.5.0 |
+|---|---|---|---|
+| ellipsoid | 20 | 3804 | 3876 |
+| ellipsoid | 80 | 15876 | 15948 |
+| ellipsoid | 200 | 45980 | 45360 |
+| Rosenbrock | 80 | 91098 | 90342 |
+| rotated ellipsoid | 5 to 200 | not solved | not solved |
+
+The axes of the ellipsoid suit the diagonal `D`, which explains the lead over CMA-ES there; the
+rotated one shows the opposite case: no run of either implementation gets there within a million
+evaluations, and those of this crate often stop earlier, stuck far from the optimum.
+
+At equal evaluations against CMA-ES (`cargo run --release --example many_variables`, mean cost and
+standard error over 10 seeds), on a plan of accelerations around two obstacles:
+
+| Variables | Evaluations | CMA-ES | CR-FM-NES | Time per evaluation, CMA-ES : CR-FM-NES |
+|---|---|---|---|---|
+| 20 | 1000 | 7.8 ± 0.7 | 7.7 ± 0.4 | 5 : 1 |
+| 20 | 10000 | 3.5 ± 0.2 | 4.6 ± 0.3 | |
+| 40 | 1000 | 12.4 ± 0.7 | 10.1 ± 0.5 | 10 : 1 |
+| 40 | 10000 | 5.56 ± 0.03 | 6.6 ± 0.2 | |
+| 80 | 1000 | 13.2 ± 0.4 | 12.0 ± 0.3 | 20 : 1 |
+| 80 | 10000 | 7.6 ± 0.2 | 7.22 ± 0.05 | |
+| 200 | 1000 | 16.4 ± 0.5 | 15.2 ± 0.3 | 50 : 1 |
+| 200 | 10000 | 9.84 ± 0.08 | 8.19 ± 0.06 | |
+
+CMA-ES gives better plans with 20 and 40 variables if the budget is large. With 200, CR-FM-NES does,
+in a fraction of the time. The time is that of the optimiser with a cheap rollout; with an
+expensive one only the evaluations count.
 
 ### Differential evolution
 
@@ -448,6 +490,9 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   against pycma and fcmaes-core (`task crosscheck:test`), which notice a missing rank-one,
   rank-μ or negative update and a transposed eigenbasis, but not an error in `h_σ` or in the basis
   of the step-size path.
+- CR-FM-NES: the natural gradient against a solution of the linear system with the Fisher
+  information computed from its definition; the population sizes printed in the paper; evaluation
+  counts against fcmaes-core.
 - Multi-objective: non-dominated sorting against an O(n²) reference (duplicates included);
   NSGA-II, NSGA-III and MOEA/D fronts on a constrained 12-item knapsack contain only
   brute-force Pareto-optimal points; NSGA-II and MOEA/D (Tchebycheff, with archive) find the
@@ -476,6 +521,9 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 
 ## Deviations
 
+- **CR-FM-NES**: the learning rate `c_1` is `0` below five variables, where the formula is negative.
+  An update that would make an entry of `D` negative is skipped. The paper has no termination
+  criteria; TolFun, TolX and TolXUp are those of CMA-ES.
 - **Minimisation everywhere**, including forward models (costs, not rewards).
 - **CMA-ES Figure 7.** Table 1's formulas give weight sums of -0.988, -0.649, -0.424 and
   -0.286 for n = 5, 10, 25, 100 (exactly `-c_1/c_μ`); the figure prints -0.95, -0.63, -0.42,
@@ -535,6 +583,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 |---|---|---|---|
 | Hansen, *The CMA Evolution Strategy: A Tutorial* (arXiv:1604.00772) | Fig. 6, Table 1 (2016 defaults with negative weights), Appendix B.2 lazy eigendecomposition, B.3 termination criteria, B.5 penalisation (63) | `cmaes` | Own eigendecomposition instead of LAPACK; IPOP from Auger and Hansen (2005), referenced by the tutorial |
 | Olesen, Nguyen, Palm, Risi, *Evolutionary Planning in Latent Space* (arXiv:2011.11293) | RMHC over a forward model, shift buffering, undiscounted return | `rhea`, `hill_climb` | the model is the caller's (no VAE/MDRNN); costs instead of rewards |
+| Nomura and Ono, *Fast Moving Natural Evolution Strategy for High-Dimensional Problems* (arXiv:2201.11422) | Algorithm 1 | `cr_fm_nes` | `c_1 = 0` below five variables; constants of FM-NES from fcmaes-core |
 | Yue et al., *Evolutionary-Based Online Motion Planning Framework for Quadruped Robot Jumping* (arXiv:2309.07633) | DE with Latin hypercube initialisation, pre-motion warm-start library with a distance threshold | `de`, `trajectory` | the paper's DE is implemented; its warm-start library is additionally used with CMA-ES for online trajectory re-planning (the brief asked for ES); no centroidal dynamics |
 | Williams, Drews, Goldfain, Rehg, Theodorou, *Information Theoretic Model Predictive Control: Theory and Applications to Autonomous Driving* (arXiv:1707.02342) | Algorithms 1 and 2: importance-weighted control updates, base distribution, exploring samples, clamped controls, Savitzky-Golay smoothing, receding horizon | `mppi` | exact importance weights for exploring samples, diagonal `Σ`; no GPU rollouts (ask/tell instead) |
 | Xue et al., *Full-Order Sampling-Based MPC for Torque-Level Locomotion Control via Diffusion-Style Annealing* (arXiv:2409.15610) | annealing over stages and the horizon (eq. 7) | `mppi::Annealing` | none |
