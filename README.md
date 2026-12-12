@@ -49,7 +49,9 @@ Implemented:
   diffusion model; random-mutation hill climbing; (μ/ρ,λ)- and (μ/ρ+λ)-ES with
   self-adaptation and the (1+1)-ES with the 1/5th rule; **CMA-ES exactly per Hansen's
   tutorial** (active weights, lazy eigendecomposition, all Appendix B.3 termination criteria,
-  ask/tell) with IPOP restarts; differential evolution with Latin hypercube initialisation and
+  ask/tell) with IPOP restarts; CR-FM-NES, whose time and memory per sample grow only linearly,
+  for hundreds of variables (compared with CMA-ES by
+  `cargo run --release --example many_variables`); differential evolution with Latin hypercube initialisation and
   a warm-start library; RADES.
 - **Memetic**: hill climbing and Rosenbrock local search, Lamarckian or Baldwinian, with
   HyGLEAM's adaptive frequency and intensity; HyGLEAM itself (diffusion model plus adaptive
@@ -73,7 +75,7 @@ Implemented:
   evolutionary programmer that evolves path-planning GAs; tree-based genetic programming over
   a caller's operator language (for example reactive navigation policies).
 
-Not implemented: parallel evaluation (use the ask/tell interface of CMA-ES or MPPI), the neural and LLM
+Not implemented: parallel evaluation (use the ask/tell interface of CMA-ES, CR-FM-NES or MPPI), the neural and LLM
 components of the source papers.
 
 ## Example

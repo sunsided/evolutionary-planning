@@ -1,6 +1,7 @@
 //! Every algorithm returns the same result for the same seed (and the run is not trivial).
 
 use evolutionary_planning::cmaes::{Config as CmaConfig, Ipop};
+use evolutionary_planning::cr_fm_nes::{Config as NesConfig, CrFmNes};
 use evolutionary_planning::diffusion::{Config as DiffusionConfig, Diffusion};
 use evolutionary_planning::ga::{Config as GaConfig, Ga, Operators};
 use evolutionary_planning::graph_path::{self, Grid};
@@ -352,4 +353,21 @@ fn sas_plans() {
     };
 
     assert_eq!(run(), run());
+}
+
+/// CR-FM-NES.
+#[test]
+fn cr_fm_nes() {
+    let run = || {
+        CrFmNes::new(vec![0.0; 10], 0.5, NesConfig::default()).minimize(
+            &mut |x: &Vec<f64>| rosenbrock(x),
+            &mut Limits::evaluations(2_000),
+            &mut (),
+            &mut SplitMix64::new(13),
+        )
+    };
+    let outcome = run();
+
+    assert_eq!(outcome, run());
+    assert!(outcome.best_cost() < 9.0);
 }

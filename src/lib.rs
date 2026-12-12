@@ -13,7 +13,7 @@
 //! | Family | Modules |
 //! |---|---|
 //! | Core | [`operators`] (traits and representations), [`budget`], [`observer`], [`rng`], [`cost`], [`objective`], [`problems`] |
-//! | Single objective | [`ga`], [`diffusion`], [`hill_climb`], [`es`], [`cmaes`], [`de`], [`memetic`] |
+//! | Single objective | [`ga`], [`diffusion`], [`hill_climb`], [`es`], [`cmaes`], [`cr_fm_nes`], [`de`], [`memetic`] |
 //! | Multi objective | [`pareto`], [`nsga2`], [`nsga3`], [`moead`] |
 //! | Quality diversity | [`map_elites`] |
 //! | Planning | [`rhea`], [`stl`], [`trajectory`], [`mppi`], [`risk`], [`barrier`], [`graph_path`], `sas` (feature `sas-plus`), [`programmer`], [`gp`] |
@@ -21,7 +21,7 @@
 //! ```mermaid
 //! graph TD
 //!     core[rng, cost, budget, observer] --> ops[operators]
-//!     ops --> single[ga, diffusion, hill_climb, es, cmaes, de]
+//!     ops --> single[ga, diffusion, hill_climb, es, cmaes, cr_fm_nes, de]
 //!     single --> memetic
 //!     ops --> multi[pareto, nsga2, nsga3, moead]
 //!     ops --> qd[map_elites]
@@ -55,6 +55,7 @@ pub mod barrier;
 pub mod budget;
 pub mod cmaes;
 pub mod cost;
+pub mod cr_fm_nes;
 pub mod de;
 pub mod diffusion;
 pub mod es;

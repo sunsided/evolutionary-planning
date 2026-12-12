@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use criterion::Criterion;
 use evolutionary_planning::cmaes::{CmaEs, Config as CmaConfig};
+use evolutionary_planning::cr_fm_nes::{Config as NesConfig, CrFmNes};
 use evolutionary_planning::de::{Config as DeConfig, De};
 use evolutionary_planning::ga::{Config as GaConfig, Ga, Operators};
 use evolutionary_planning::map_elites::{Config as QdConfig, Grid as QdGrid, MapElites};
@@ -44,6 +45,7 @@ fn main() {
         .configure_from_args();
 
     bench_cmaes(&mut criterion);
+    bench_cr_fm_nes(&mut criterion);
     bench_population_methods(&mut criterion);
     bench_de(&mut criterion);
     bench_map_elites(&mut criterion);
@@ -58,6 +60,20 @@ fn main() {
     bench_sas(&mut criterion);
     bench_intersection(&mut criterion);
     criterion.final_summary();
+}
+
+/// One CR-FM-NES generation in 100 and 1000 dimensions.
+fn bench_cr_fm_nes(c: &mut Criterion) {
+    for n in [100, 1000] {
+        c.bench_function(&format!("cr_fm_nes/generation/{n}d"), |b| {
+            let mut nes = CrFmNes::new(vec![1.0; n], 0.5, NesConfig::default());
+            let mut rng = SplitMix64::new(1);
+            b.iter(|| {
+                let costs: Vec<f64> = nes.ask(&mut rng).iter().map(|x| sphere(x)).collect();
+                black_box(nes.tell(&costs));
+            });
+        });
+    }
 }
 
 /// One CMA-ES generation in 20, 50 and 100 dimensions, and a full run on the 10D sphere.
