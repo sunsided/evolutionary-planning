@@ -60,9 +60,9 @@ fn main() {
     criterion.final_summary();
 }
 
-/// One CMA-ES generation in 20 and 50 dimensions, and a full run on the 10D sphere.
+/// One CMA-ES generation in 20, 50 and 100 dimensions, and a full run on the 10D sphere.
 fn bench_cmaes(c: &mut Criterion) {
-    for n in [20, 50] {
+    for n in [20, 50, 100] {
         c.bench_function(&format!("cmaes/generation/{n}d"), |b| {
             let mut cma = CmaEs::new(vec![1.0; n], 0.5, CmaConfig::default());
             let mut rng = SplitMix64::new(1);

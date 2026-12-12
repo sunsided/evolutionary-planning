@@ -1,9 +1,11 @@
-//! The symmetric eigendecomposition behind CMA-ES: the cyclic Jacobi method.
+//! The symmetric eigendecomposition behind CMA-ES: Householder reduction to tridiagonal form,
+//! then QL iterations with implicit shifts (the EISPACK routines `tred2` and `tql2`, after
+//! Bowdler, Martin, Reinsch and Wilkinson 1968).
 //!
-//! Jacobi is slower than tridiagonalisation plus QL for large `n`, but it is simple, accurate
-//! to rounding for symmetric matrices (eigenvalues to high relative accuracy), needs no
-//! `std`, and CMA-ES decomposes lazily (see [`super::Parameters::eigen_interval`]), so its
-//! `O(n³)` cost per sweep is amortised over many generations.
+//! With up to about 200 variables CMA-ES decomposes in every generation, see
+//! [`super::Parameters::eigen_interval`], which is most of its running time there.
+//! Both steps need `O(n³)` operations, a fraction of those of the simpler Jacobi method. The work
+//! matrix holds the vectors as rows, so that all inner loops run over adjacent numbers.
 
 use alloc::vec::Vec;
 
@@ -17,59 +19,234 @@ pub(crate) struct Eigen {
 }
 
 /// Decomposes the symmetric row-major `n × n` matrix `matrix` (only its upper triangle is
-/// trusted; the lower one is mirrored).
+/// read). If it has an entry that is not finite, the values are `NaN` and the vectors those of the
+/// identity.
 pub(crate) fn decompose(matrix: &[f64], n: usize) -> Eigen {
-    let mut a = symmetrised(matrix, n);
-    let mut v = identity(n);
-    for _sweep in 0..100 {
-        if off_diagonal_norm(&a, n) <= f64::EPSILON * f64::EPSILON * diagonal_norm(&a, n) {
-            break;
-        }
-
-        for p in 0..n {
-            for q in p + 1..n {
-                rotate(&mut a, &mut v, n, p, q);
-            }
-        }
+    if matrix.iter().any(|value| !value.is_finite()) {
+        return Eigen {
+            values: alloc::vec![f64::NAN; n],
+            vectors: identity(n),
+        };
     }
 
+    let mut work = Tridiagonal::reduce(matrix, n);
+    work.accumulate();
+    work.diagonalise();
+
     Eigen {
-        values: (0..n).map(|i| a[i * n + i]).collect(),
-        vectors: v,
+        values: work.diagonal,
+        vectors: transpose(&work.rows, n),
     }
 }
 
-/// Decomposes `matrix` starting from the orthonormal `basis` of a previous decomposition:
-/// Jacobi runs on `Bᵀ C B`, which is nearly diagonal when C changed little, so it converges in
-/// one or two sweeps instead of about ten; the eigenvectors are `B V`. The result is the same
-/// decomposition up to rounding.
-pub(crate) fn decompose_in_basis(matrix: &[f64], n: usize, basis: &[f64]) -> Eigen {
-    let c = symmetrised(matrix, n);
-    let rotated = multiply(&transpose(basis, n), &multiply(&c, basis, n), n);
-    let inner = decompose(&rotated, n);
-
-    Eigen {
-        values: inner.values,
-        vectors: multiply(basis, &inner.vectors, n),
-    }
+/// A symmetric matrix on its way to diagonal form.
+struct Tridiagonal {
+    /// The dimension.
+    n: usize,
+    /// The transformation so far, one basis vector per row. During the reduction its first rows
+    /// hold the part of the matrix that is not reduced yet, the others the reflections.
+    rows: Vec<f64>,
+    /// The diagonal, in the end the eigenvalues.
+    diagonal: Vec<f64>,
+    /// The elements next to the diagonal; `off[i]` is between `i - 1` and `i` after the
+    /// reduction, between `i` and `i + 1` during the iterations.
+    off: Vec<f64>,
 }
 
-/// The product of two row-major `n × n` matrices.
-fn multiply(a: &[f64], b: &[f64], n: usize) -> Vec<f64> {
-    let mut out = alloc::vec![0.0; n * n];
-    for i in 0..n {
-        for k in 0..n {
-            let aik = a[i * n + k];
-            if aik == 0.0 {
-                continue;
-            }
-            for j in 0..n {
-                out[i * n + j] += aik * b[k * n + j];
-            }
+impl Tridiagonal {
+    /// Reduces `matrix` to tridiagonal form by one reflection per row, from the last one up.
+    fn reduce(matrix: &[f64], n: usize) -> Self {
+        let mut this = Self {
+            n,
+            rows: matrix.to_vec(),
+            diagonal: (0..n).map(|j| matrix[j * n + n - 1]).collect(),
+            off: alloc::vec![0.0; n],
+        };
+        for i in (1..n).rev() {
+            let scale: f64 = this.diagonal[..i].iter().map(|value| value.abs()).sum();
+            let length = if scale == 0.0 {
+                this.skip(i);
+                0.0
+            } else {
+                this.reflect(i, scale)
+            };
+            this.diagonal[i] = length;
+        }
+
+        this
+    }
+
+    /// Row `i` is reduced already: moves on to the next one.
+    fn skip(&mut self, i: usize) {
+        let n = self.n;
+        self.off[i] = self.diagonal[i - 1];
+        for j in 0..i {
+            self.diagonal[j] = self.rows[j * n + i - 1];
+            self.rows[j * n + i] = 0.0;
+            self.rows[i * n + j] = 0.0;
         }
     }
 
-    out
+    /// Eliminates row `i`, which is in `diagonal[..i]` and whose absolute values sum to `scale`,
+    /// and applies the reflection to the rest of the matrix. Returns half the squared length of
+    /// the reflection vector.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names of the published routine"
+    )]
+    fn reflect(&mut self, i: usize, scale: f64) -> f64 {
+        let n = self.n;
+        let (vector, _) = self.diagonal.split_at_mut(i);
+        let mut h = 0.0;
+        for value in &mut *vector {
+            *value /= scale;
+            h += *value * *value;
+        }
+
+        let last = vector[i - 1];
+        let pivot = -libm::copysign(libm::sqrt(h), last);
+        self.off[i] = scale * pivot;
+        h -= last * pivot;
+        vector[i - 1] = last - pivot;
+
+        // `off[..i]` becomes the matrix times the vector, of which only a triangle is stored.
+        let (product, _) = self.off.split_at_mut(i);
+        product.fill(0.0);
+        for j in 0..i {
+            let row = &self.rows[j * n..j * n + i];
+            let factor = vector[j];
+            let mut sum = product[j] + row[j] * factor;
+            for k in j + 1..i {
+                sum += row[k] * vector[k];
+                product[k] += row[k] * factor;
+            }
+            product[j] = sum;
+        }
+
+        self.rows[i * n..i * n + i].copy_from_slice(vector);
+        let along: f64 = product.iter().zip(&*vector).map(|(p, v)| p / h * v).sum();
+        for (p, v) in product.iter_mut().zip(&*vector) {
+            *p = *p / h - along / (h + h) * v;
+        }
+        for j in 0..i {
+            let (v, p) = (vector[j], product[j]);
+            let row = &mut self.rows[j * n..=j * n + i];
+            for k in j..i {
+                row[k] -= v * product[k] + p * vector[k];
+            }
+            vector[j] = row[i - 1];
+            row[i] = 0.0;
+        }
+
+        h
+    }
+
+    /// Multiplies the reflections, so that `rows` becomes the basis of the tridiagonal form.
+    fn accumulate(&mut self) {
+        let n = self.n;
+        for i in 0..n - 1 {
+            self.rows[i * n + n - 1] = self.rows[i * n + i];
+            self.rows[i * n + i] = 1.0;
+            let h = self.diagonal[i + 1];
+            let (done, rest) = self.rows.split_at_mut((i + 1) * n);
+            let reflection = &mut rest[..=i];
+            if h != 0.0 {
+                for row in done.chunks_exact_mut(n) {
+                    let row = &mut row[..=i];
+                    let along = dot(reflection, row) / h;
+                    for (value, v) in row.iter_mut().zip(&*reflection) {
+                        *value -= along * v;
+                    }
+                }
+            }
+            reflection.fill(0.0);
+        }
+
+        for j in 0..n {
+            self.diagonal[j] = self.rows[j * n + n - 1];
+            self.rows[j * n + n - 1] = 0.0;
+        }
+        self.rows[n * n - 1] = 1.0;
+    }
+
+    /// Finds the eigenvalues one by one and rotates the basis along.
+    fn diagonalise(&mut self) {
+        let n = self.n;
+        self.off.rotate_left(1);
+        self.off[n - 1] = 0.0;
+        let mut shift = 0.0;
+        let mut size: f64 = 0.0;
+        for l in 0..n {
+            size = size.max(self.diagonal[l].abs() + self.off[l].abs());
+            let negligible = f64::EPSILON * size;
+            // Two or three iterations are usual; the limit only guards against rounding.
+            for _ in 0..50 {
+                if self.off[l].abs() <= negligible {
+                    break;
+                }
+                let end = (l..n - 1)
+                    .find(|&m| self.off[m].abs() <= negligible)
+                    .unwrap_or(n - 1);
+                shift += self.shift(l);
+                self.sweep(l, end);
+            }
+            self.diagonal[l] += shift;
+            self.off[l] = 0.0;
+        }
+    }
+
+    /// Subtracts an estimate of the eigenvalue `l` from the diagonal and returns it.
+    fn shift(&mut self, l: usize) -> f64 {
+        let (first, off) = (self.diagonal[l], self.off[l]);
+        let p = (self.diagonal[l + 1] - first) / (2.0 * off);
+        let r = p + libm::copysign(libm::hypot(p, 1.0), p);
+        self.diagonal[l] = off / r;
+        self.diagonal[l + 1] = off * r;
+        let shift = first - self.diagonal[l];
+        for value in &mut self.diagonal[l + 2..] {
+            *value -= shift;
+        }
+
+        shift
+    }
+
+    /// One QL iteration on the block from `l` to `end`, as plane rotations from its end up.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the names of the published routine"
+    )]
+    fn sweep(&mut self, l: usize, end: usize) {
+        let n = self.n;
+        let (next_diagonal, next_off) = (self.diagonal[l + 1], self.off[l + 1]);
+        let mut p = self.diagonal[end];
+        let (mut c, mut c2, mut c3) = (1.0, 1.0, 1.0);
+        let (mut s, mut s2) = (0.0, 0.0);
+        for i in (l..end).rev() {
+            (c3, c2, s2) = (c2, c, s);
+            let g = c * self.off[i];
+            let h = c * p;
+            let r = libm::hypot(p, self.off[i]);
+            self.off[i + 1] = s * r;
+            s = self.off[i] / r;
+            c = p / r;
+            p = c * self.diagonal[i] - s * g;
+            self.diagonal[i + 1] = h + s * (c * g + s * self.diagonal[i]);
+
+            let (upper, lower) = self.rows[i * n..(i + 2) * n].split_at_mut(n);
+            for (a, b) in upper.iter_mut().zip(lower) {
+                (*a, *b) = (c * *a - s * *b, s * *a + c * *b);
+            }
+        }
+
+        p = -s * s2 * c3 * next_off * self.off[l] / next_diagonal;
+        self.off[l] = s * p;
+        self.diagonal[l] = c * p;
+    }
+}
+
+/// The inner product of two vectors.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
 }
 
 /// The transpose of a row-major `n × n` matrix.
@@ -84,18 +261,6 @@ fn transpose(a: &[f64], n: usize) -> Vec<f64> {
     out
 }
 
-/// Copies the upper triangle of `matrix` into a full symmetric matrix.
-fn symmetrised(matrix: &[f64], n: usize) -> Vec<f64> {
-    let mut a = matrix.to_vec();
-    for i in 0..n {
-        for j in 0..i {
-            a[i * n + j] = a[j * n + i];
-        }
-    }
-
-    a
-}
-
 /// The `n × n` identity, row-major.
 pub(crate) fn identity(n: usize) -> Vec<f64> {
     let mut m = alloc::vec![0.0; n * n];
@@ -106,107 +271,78 @@ pub(crate) fn identity(n: usize) -> Vec<f64> {
     m
 }
 
-/// The squared Frobenius norm of the strict upper triangle.
-fn off_diagonal_norm(a: &[f64], n: usize) -> f64 {
-    let mut sum = 0.0;
-    for p in 0..n {
-        for q in p + 1..n {
-            sum += a[p * n + q] * a[p * n + q];
-        }
-    }
-
-    sum
-}
-
-/// The squared norm of the diagonal.
-fn diagonal_norm(a: &[f64], n: usize) -> f64 {
-    (0..n).map(|i| a[i * n + i] * a[i * n + i]).sum()
-}
-
-/// Applies the Jacobi rotation that zeroes `a[p][q]` to `a` (both sides) and to `v` (right).
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the textbook names of the Jacobi rotation"
-)]
-fn rotate(a: &mut [f64], v: &mut [f64], n: usize, p: usize, q: usize) {
-    let apq = a[p * n + q];
-    if apq == 0.0 {
-        return;
-    }
-
-    let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-    let t = libm::copysign(1.0, theta) / (theta.abs() + libm::sqrt(theta * theta + 1.0));
-    let c = 1.0 / libm::sqrt(t * t + 1.0);
-    let s = t * c;
-    for k in 0..n {
-        let (akp, akq) = (a[k * n + p], a[k * n + q]);
-        a[k * n + p] = c * akp - s * akq;
-        a[k * n + q] = s * akp + c * akq;
-    }
-
-    for k in 0..n {
-        let (apk, aqk) = (a[p * n + k], a[q * n + k]);
-        a[p * n + k] = c * apk - s * aqk;
-        a[q * n + k] = s * apk + c * aqk;
-    }
-
-    a[p * n + q] = 0.0;
-    a[q * n + p] = 0.0;
-    for k in 0..n {
-        let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-        v[k * n + p] = c * vkp - s * vkq;
-        v[k * n + q] = s * vkp + c * vkq;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
 
     use super::*;
 
-    proptest! {
-        /// `C b_i = λ_i b_i` and `Bᵀ B = I` for random symmetric matrices.
-        #[test]
-        fn decomposes_symmetric_matrices(entries in proptest::collection::vec(-10.0f64..10.0, 36)) {
-            let n = 6;
-            let a = symmetrised(&entries, n);
-            let eigen = decompose(&a, n);
-            for i in 0..n {
-                for row in 0..n {
-                    let cb: f64 = (0..n).map(|k| a[row * n + k] * eigen.vectors[k * n + i]).sum();
-                    prop_assert!((cb - eigen.values[i] * eigen.vectors[row * n + i]).abs() < 1e-9);
-                }
-                for j in 0..n {
-                    let dot: f64 = (0..n).map(|k| eigen.vectors[k * n + i] * eigen.vectors[k * n + j]).sum();
-                    let expected = if i == j { 1.0 } else { 0.0 };
-                    prop_assert!((dot - expected).abs() < 1e-12);
-                }
+    /// Asserts `C b_i = λ_i b_i` and `Bᵀ B = I` up to rounding, relative to the largest
+    /// eigenvalue.
+    fn assert_decomposes(matrix: &[f64], n: usize) {
+        let eigen = decompose(matrix, n);
+        let size = eigen.values.iter().fold(1e-300, |a: f64, b| a.max(b.abs()));
+        let columns = transpose(&eigen.vectors, n);
+        for i in 0..n {
+            let b = &columns[i * n..(i + 1) * n];
+            for row in 0..n {
+                let cb: f64 = (0..n)
+                    .map(|k| matrix[row.min(k) * n + row.max(k)] * b[k])
+                    .sum();
+                let error = (cb - eigen.values[i] * b[row]).abs();
+                assert!(error < 1e-13 * size, "n = {n}, pair {i}: {error}");
+            }
+            for j in 0..n {
+                let expected = if i == j { 1.0 } else { 0.0 };
+                let product = dot(b, &columns[j * n..(j + 1) * n]);
+                assert!((product - expected).abs() < 1e-13, "n = {n}: {product}");
             }
         }
     }
 
-    /// Starting from an old basis gives the same eigenpairs.
-    #[test]
-    fn warm_start_agrees() {
-        let a = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
-        let cold = decompose(&a, 3);
-        let nudged = [4.1, 1.0, 0.5, 1.0, 3.0, 0.25, 0.5, 0.25, 2.0];
-        let warm = decompose_in_basis(&nudged, 3, &cold.vectors);
-        let fresh = decompose(&nudged, 3);
-        let mut w = warm.values.clone();
-        let mut f = fresh.values.clone();
-        w.sort_by(f64::total_cmp);
-        f.sort_by(f64::total_cmp);
+    proptest! {
+        /// Random symmetric matrices; what is below the diagonal does not matter.
+        #[test]
+        fn decomposes_symmetric_matrices(
+            n in 1usize..9,
+            entries in proptest::collection::vec(-10.0f64..10.0, 64),
+        ) {
+            assert_decomposes(&entries[..n * n], n);
+        }
 
-        assert!(w.iter().zip(&f).all(|(x, y)| (x - y).abs() < 1e-12));
-        for i in 0..3 {
-            for row in 0..3 {
-                let cb: f64 = (0..3)
-                    .map(|k| nudged[row * 3 + k] * warm.vectors[k * 3 + i])
-                    .sum();
-                assert!((cb - warm.values[i] * warm.vectors[row * 3 + i]).abs() < 1e-12);
+        /// Entries of very different size and many zeros, which make matrices that are reduced
+        /// already, singular or with repeated eigenvalues.
+        #[test]
+        fn decomposes_badly_scaled_matrices(
+            n in 1usize..9,
+            entries in proptest::collection::vec(
+                prop_oneof![Just(0.0), Just(1.0), (-1.0f64..1.0), (-1e-9f64..1e-9), (-1e9f64..1e9)],
+                64,
+            ),
+        ) {
+            assert_decomposes(&entries[..n * n], n);
+        }
+    }
+
+    /// The second-difference matrix has the eigenvalues `2 - 2 cos(π k / (n + 1))`.
+    #[test]
+    fn many_variables() {
+        let n: u32 = 100;
+        let size = n as usize;
+        let mut matrix = alloc::vec![0.0; size * size];
+        for i in 0..size {
+            matrix[i * size + i] = 2.0;
+            if i + 1 < size {
+                matrix[i * size + i + 1] = -1.0;
             }
+        }
+        assert_decomposes(&matrix, size);
+
+        let mut values = decompose(&matrix, size).values;
+        values.sort_by(f64::total_cmp);
+        for (k, value) in (1..=n).zip(values) {
+            let angle = core::f64::consts::PI * f64::from(k) / f64::from(n + 1);
+            assert!((value - (2.0 - 2.0 * libm::cos(angle))).abs() < 1e-13);
         }
     }
 
@@ -217,5 +353,16 @@ mod tests {
 
         assert_eq!(eigen.values, [3.0, 5.0]);
         assert_eq!(eigen.vectors, identity(2));
+    }
+
+    /// A matrix that overflowed ends the search instead of looping or panicking.
+    #[test]
+    fn not_finite() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let eigen = decompose(&[1.0, bad, bad, 1.0], 2);
+
+            assert!(eigen.values.iter().all(|value| value.is_nan()));
+            assert_eq!(eigen.vectors, identity(2));
+        }
     }
 }

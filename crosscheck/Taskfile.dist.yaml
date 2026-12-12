@@ -10,7 +10,7 @@ tasks:
       - cargo test
 
   table:
-    desc: Print the comparison table of docs/design.md (takes about ten minutes)
+    desc: Print the comparison table of docs/design.md (takes a few minutes)
     cmds:
       - cargo run --release
 
