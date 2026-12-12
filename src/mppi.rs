@@ -25,6 +25,26 @@
 //!     advance --> plan
 //! ```
 //!
+//! # Variants
+//!
+//! The options of [`Mppi`] turn it into most of the published variants, and can be combined:
+//!
+//! | Option | Method | Helps when |
+//! |---|---|---|
+//! | [`Mppi::set_noise`] | LP-MPPI, coloured noise | the system has inertia, or the controls chatter |
+//! | [`Mppi::set_annealing`] | DIAL-MPC | one noise level is too wide to settle or too narrow to escape |
+//! | [`Mppi::set_guide`] | SVG-MPPI | the average of good plans is bad, as with an obstacle ahead |
+//! | [`Mppi::set_covariance`], [`optimal_covariance`] | CoVO-MPC | the Hessian of a smooth cost is known |
+//! | [`Mppi::set_curvature`], [`Mppi::ask_with_model`] | variance-reduced MPPI | the cost is smooth and ill-conditioned |
+//! | [`Mppi::set_points`], [`Mppi::set_elites`], [`Mppi::set_weight_range`], [`Mppi::set_variance_momentum`] | dsMPPI | there are only a few dozen rollouts |
+//! | [`Mppi::repair`] with [`barrier`](crate::barrier) | Shield-MPPI | the plan must slow down before a border |
+//! | [`RiskAverse`](crate::risk::RiskAverse) objective | RA-MPPI, DR²-MPPI | rare disturbances are expensive |
+//!
+//! Smooth noise is the first one to try: it costs no rollouts. The example `mppi_variants`
+//! compares them with each other and with CMA-ES at equal numbers of rollouts.
+//!
+//! # Running it
+//!
 //! [`Mppi::replan`] runs the whole loop for a serial objective. To evaluate the rollouts in
 //! parallel, call [`Mppi::ask`], cost the candidates on threads or a GPU, and hand the costs
 //! to [`Mppi::tell`].
@@ -63,15 +83,12 @@ use alloc::vec::Vec;
 
 use rand_core::Rng;
 
-use crate::barrier::{Repair, Repaired};
 use crate::operators::real::Bounds;
 use crate::trajectory::shift_controls;
-use crate::{Objective, ranking, sanitize, standard_normal};
+use crate::{ranking, sanitize};
 
-use self::guide::Path;
-use self::matrix::Lower;
 use self::model::shift_hessian;
-use self::points::{fill, fixed_points};
+use self::points::fill;
 use self::proposal::Proposal;
 use self::sampler::Sampler;
 
@@ -86,8 +103,10 @@ mod guide;
 pub(crate) mod matrix;
 mod model;
 mod noise;
+mod options;
 mod points;
 mod proposal;
+mod replan;
 mod sampler;
 
 /// Parameters of an [`Mppi`] controller.
@@ -321,230 +340,6 @@ impl Mppi {
         mppi
     }
 
-    /// Correlates the noise between the controls of one step by the row-major `controls ×
-    /// controls` matrix `correlation`; [`Config::sigma`] stays the deviation of each control.
-    /// The implicit control cost uses the same correlation.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `correlation` is not a symmetric, positive definite matrix of that size with a
-    /// unit diagonal.
-    pub fn set_control_correlation(&mut self, correlation: &[f64]) {
-        let n = self.config.sigma.len();
-        assert_square_symmetric(correlation, n);
-        assert!(
-            (0..n).all(|i| (correlation[i * n + i] - 1.0).abs() < 1e-9),
-            "a correlation matrix has a unit diagonal"
-        );
-        self.sampler.controls =
-            Some(Lower::cholesky(correlation, n).expect("correlation must be positive definite"));
-        self.asked = false;
-    }
-
-    /// Changes [`Config::sigma`], keeping the plan.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `sigma` does not hold one finite, positive value per control.
-    pub fn set_sigma(&mut self, sigma: Vec<f64>) {
-        assert_eq!(sigma.len(), self.config.sigma.len(), "one per control");
-        self.config.sigma = sigma;
-        self.config.validate();
-        self.restore_deviations();
-        self.asked = false;
-    }
-
-    /// Changes [`Config::lambda`], keeping the plan.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `lambda` is finite and positive.
-    pub fn set_lambda(&mut self, lambda: f64) {
-        self.config.lambda = lambda;
-        self.config.validate();
-        self.asked = false;
-    }
-
-    /// Correlates the noise over time. Only the sampling changes: control effort is still priced
-    /// by [`Config::sigma`] at every step on its own.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a parameter of `noise` is out of its documented range.
-    pub fn set_noise(&mut self, noise: Noise) {
-        self.sampler.time = noise.factor(self.config.steps);
-        self.asked = false;
-    }
-
-    /// Splits every control period into updates with shrinking noise. A [`Mppi::replan`] then
-    /// takes [`Annealing::stages`] × [`Config::samples`] evaluations. With [`Mppi::ask`] and
-    /// [`Mppi::tell`], repeat the pair once per stage before [`Mppi::advance`]; updates beyond
-    /// the last stage keep its noise.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a parameter of `annealing` is out of its documented range.
-    pub fn set_annealing(&mut self, annealing: Annealing) {
-        annealing.validate();
-        self.annealing = annealing;
-        self.stage = 0;
-        self.asked = false;
-    }
-
-    /// Estimates a [`Model`] of the cost before every update of [`Mppi::replan`], or stops doing so.
-    /// It takes 2 × [`Curvature::pairs`] more evaluations per update. [`Mppi::ask`] does not
-    /// estimate anything; use [`Mppi::set_covariance`] or [`Mppi::ask_with_model`] there.
-    ///
-    /// [`ModelUse::Covariance`] replaces every other setting of the noise except the annealing
-    /// schedule, like [`Mppi::set_covariance`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if a parameter of `curvature` is out of its documented range.
-    pub fn set_curvature(&mut self, curvature: Option<Curvature>) {
-        if let Some(curvature) = &curvature {
-            curvature.validate();
-        }
-        self.curvature = curvature;
-        self.hessian = None;
-    }
-
-    /// Lets guide particles pick one mode of the cost at the start of every [`Mppi::replan`], or
-    /// stops doing so. It takes [`Guide::evaluations`] more evaluations per control period.
-    /// [`Mppi::ask`] knows nothing of it: the particles need many small batches one after the
-    /// other, which is the opposite of one large parallel batch.
-    ///
-    /// The fitted deviations replace [`Config::sigma`] for the sampling of that period only, and
-    /// have no effect under [`Mppi::set_covariance`]. Control effort is still priced by
-    /// `sigma`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a parameter of `guide` is out of its documented range.
-    pub fn set_guide(&mut self, guide: Option<Guide>) {
-        if let Some(guide) = &guide {
-            guide.validate();
-        }
-        self.guide = guide;
-    }
-
-    /// Chooses between random noise and a fixed set of evenly spread points. Exploring samples
-    /// always stay random.
-    pub fn set_points(&mut self, points: Points) {
-        self.points = points;
-        self.fixed = match points {
-            Points::Random => Vec::new(),
-            Points::Fixed => fixed_points(
-                self.config.plan_samples().saturating_sub(self.elite_count),
-                self.nominal.len(),
-            ),
-        };
-        self.asked = false;
-    }
-
-    /// Samples the `count` cheapest sequences of every update again in the next one, moved
-    /// forward with the plan, so that [`Plan::best`] does not lose a good sequence again. They
-    /// take the place of as many samples; until there are any, the plan itself does.
-    ///
-    /// The weights treat them like any other sample, although they were not drawn from the
-    /// current distribution: a useful bias towards what worked, but a bias.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `count` is less than [`Config::samples`].
-    pub fn set_elites(&mut self, count: usize) {
-        assert!(
-            count < self.config.samples,
-            "there must be samples besides the elites"
-        );
-        self.elite_count = count;
-        self.elites.truncate(count);
-        // The number of fixed points depends on it.
-        self.set_points(self.points);
-    }
-
-    /// Adapts the temperature, or stops doing so: after every update [`Config::lambda`] shrinks
-    /// by 10 % if the weights, relative to the largest one, sum to more than the upper end of
-    /// `range`, and grows by 20 % if they sum to less than the lower end. The sum is roughly the
-    /// number of samples that matter; Walker et al. (2026) use `(5.0, 10.0)`.
-    ///
-    /// The temperature also prices control effort. With [`Config::persistence`] `1` there is
-    /// none, and only the averaging adapts.
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `range` satisfies `1 ≤ low ≤ high`.
-    pub fn set_weight_range(&mut self, range: Option<(f64, f64)>) {
-        if let Some((low, high)) = range {
-            assert!(1.0 <= low && low <= high, "the range must be in order");
-        }
-        self.weight_range = range;
-    }
-
-    /// Fits the deviation of every step and control to the weighted samples after each update
-    /// of a control period, keeping the fraction `momentum` of the old variance, or stops doing
-    /// so. It only matters with several [stages](Mppi::set_annealing): every period starts from
-    /// [`Config::sigma`] again. It has no effect under [`Mppi::set_covariance`].
-    ///
-    /// # Panics
-    ///
-    /// Panics unless `momentum` is in `[0, 1)`.
-    pub fn set_variance_momentum(&mut self, momentum: Option<f64>) {
-        assert!(
-            momentum.is_none_or(|m| (0.0..1.0).contains(&m)),
-            "the momentum must be in [0, 1)"
-        );
-        self.variance_momentum = momentum;
-        self.restore_deviations();
-    }
-
-    /// Samples with the row-major covariance `covariance` over the whole plan (`steps ×
-    /// controls` rows), until it is replaced or [`Mppi::clear_covariance`] is called. It
-    /// overrides every other setting of the noise except the annealing schedule.
-    ///
-    /// Only the sampling changes: control effort is still priced by [`Config::sigma`]. For a
-    /// quadratic cost, repeated updates therefore settle on the same plan whatever the
-    /// covariance; for other costs the covariance also decides how far the cost is smoothed. The
-    /// covariance does not move with the plan; set a new one after [`Mppi::advance`] if it
-    /// depends on the plan.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `covariance` is not a symmetric, positive definite matrix of that size.
-    pub fn set_covariance(&mut self, covariance: &[f64]) {
-        let n = self.nominal.len();
-        assert_square_symmetric(covariance, n);
-        self.sampler.full =
-            Some(Lower::cholesky(covariance, n).expect("covariance must be positive definite"));
-        self.asked = false;
-    }
-
-    /// Returns to the noise described by the configuration.
-    pub fn clear_covariance(&mut self) {
-        self.sampler.full = None;
-        self.asked = false;
-    }
-
-    /// Measures control effort from `reference` (`steps × controls` values) instead of the
-    /// fraction [`Config::persistence`] of the plan, for example to stay close to the controls of
-    /// a motion planner. It moves forward with the plan and lasts until [`Mppi::reset`] or
-    /// [`Mppi::clear_reference`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `reference` does not hold `steps × controls` finite values.
-    pub fn set_reference(&mut self, reference: Vec<f64>) {
-        self.assert_plan(&reference);
-        self.reference = Some(reference);
-        self.asked = false;
-    }
-
-    /// Measures control effort from the fraction [`Config::persistence`] of the plan again.
-    pub fn clear_reference(&mut self) {
-        self.reference = None;
-        self.asked = false;
-    }
-
     /// The parameters.
     #[must_use]
     pub fn config(&self) -> &Config {
@@ -732,219 +527,6 @@ impl Mppi {
             effective_samples,
             per_step: self.config.sigma.len(),
         }
-    }
-
-    /// Plans one control period: shifts the previous plan by one step, if there is one, and
-    /// updates it with exactly [`Config::samples`] evaluations of `objective` per
-    /// [stage](Mppi::set_annealing), which rolls a control sequence out from the current state.
-    pub fn replan<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        if self.stale {
-            self.advance();
-        }
-
-        self.stage = 0;
-        let mut best = (f64::INFINITY, Vec::new());
-        if let Some(guide) = self.guide {
-            best = (self.follow(guide, objective, rng), self.nominal.clone());
-        }
-        for _ in 1..self.annealing.stages {
-            let plan = self.update(objective, rng);
-            if plan.min_cost < best.0 {
-                best = (plan.min_cost, plan.best);
-            }
-        }
-
-        let mut plan = self.update(objective, rng);
-        if best.0 < plan.min_cost {
-            (plan.min_cost, plan.best) = best;
-        }
-        self.stale = true;
-
-        plan
-    }
-
-    /// Repairs the current plan where it misses a constraint, typically a
-    /// [barrier condition](crate::barrier) after a [`Mppi::replan`]; execute the first control of
-    /// [`Mppi::nominal`] afterwards, not of the returned [`Plan`]. The repaired plan is also where
-    /// the next period starts. Candidates already asked for are discarded.
-    ///
-    /// `violation` rolls the plan out from the current state and returns zero if it is fine.
-    pub fn repair<O>(&mut self, repair: &Repair, violation: &mut O) -> Repaired
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-    {
-        self.asked = false;
-
-        repair.apply(&mut self.nominal, self.bounds.as_ref(), violation)
-    }
-
-    /// Moves the plan to the end of the best guide particle and fits the noise to its path.
-    /// Returns the cost of the new plan; if every particle failed, nothing changes.
-    fn follow<O, R>(&mut self, guide: Guide, objective: &mut O, rng: &mut R) -> f64
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        self.sampler.scales = self.annealing.scales(0, self.config.steps);
-        let mut best: Option<Path> = None;
-        for particle in 0..guide.particles {
-            let mut start = self.nominal.clone();
-            if particle > 0 {
-                start = self.perturbed(&start, rng);
-            }
-            let path = self.transport(guide, start, objective, rng);
-            if path.end_cost() < best.as_ref().map_or(f64::INFINITY, Path::end_cost) {
-                best = Some(path);
-            }
-        }
-
-        let Some(path) = best else {
-            return f64::INFINITY;
-        };
-        self.sampler.deviations =
-            guide.fit_deviations(&path, &self.config.sigma, self.config.lambda);
-        self.nominal = path.end().to_vec();
-
-        path.end_cost()
-    }
-
-    /// Moves one guide particle from `plan` towards cheaper plans: gradient steps on the
-    /// expected weight `exp(-cost / λ)`, estimated from samples and preconditioned with the
-    /// covariance of the noise.
-    fn transport<O, R>(
-        &self,
-        guide: Guide,
-        mut plan: Vec<f64>,
-        objective: &mut O,
-        rng: &mut R,
-    ) -> Path
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        let mut path = Path {
-            costs: alloc::vec![sanitize(objective.evaluate(&plan))],
-            plans: alloc::vec![plan.clone()],
-        };
-        for _ in 0..guide.iterations {
-            let samples: Vec<Vec<f64>> = (0..guide.samples)
-                .map(|_| self.perturbed(&plan, rng))
-                .collect();
-            let effort = self.effort_gradient(&plan);
-            let costs: Vec<f64> = samples
-                .iter()
-                .map(|sample| sanitize(objective.evaluate(sample)) + dot(&effort, sample))
-                .collect();
-            if let Some((weights, _)) = softmin(&costs, self.config.lambda) {
-                for (u, mean) in plan.iter_mut().zip(weighted_mean(&weights, &samples)) {
-                    *u += guide.step * (mean - *u);
-                }
-            }
-
-            path.costs.push(sanitize(objective.evaluate(&plan)));
-            path.plans.push(plan.clone());
-        }
-
-        path
-    }
-
-    /// A sample around `plan`, inside the bounds.
-    fn perturbed<R: Rng + ?Sized>(&self, plan: &[f64], rng: &mut R) -> Vec<f64> {
-        let mut sample: Vec<f64> = plan.iter().map(|_| standard_normal(rng)).collect();
-        self.sampler.color(&mut sample);
-        add(&mut sample, plan);
-        if let Some(bounds) = &self.bounds {
-            bounds.clamp(&mut sample);
-        }
-
-        sample
-    }
-
-    /// One [`Mppi::ask`] and [`Mppi::tell`], with a model if one is to be estimated.
-    fn update<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        let model = self
-            .curvature
-            .map(|curvature| self.estimate(curvature, objective, rng));
-        let candidates = match model {
-            Some((ModelUse::Proposal, model)) => self.ask_with_model(&model, rng),
-            Some((ModelUse::Covariance, model)) => {
-                self.set_covariance(&self.covariance_for(&model.hessian));
-                self.ask(rng)
-            }
-            None => self.ask(rng),
-        };
-        let costs: Vec<f64> = candidates
-            .iter()
-            .map(|candidate| objective.evaluate(candidate))
-            .collect();
-
-        self.tell(&costs)
-    }
-
-    /// Estimates a model of the cost around the plan, with the Hessian averaged over updates.
-    fn estimate<O, R>(
-        &mut self,
-        curvature: Curvature,
-        objective: &mut O,
-        rng: &mut R,
-    ) -> (ModelUse, Model)
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        let deviations: Vec<f64> = self
-            .config
-            .sigma
-            .iter()
-            .map(|sigma| curvature.spread * sigma)
-            .collect();
-        let bounds = self.bounds.as_ref();
-        let mut inside = |plan: &Vec<f64>| {
-            let mut plan = plan.clone();
-            if let Some(bounds) = bounds {
-                bounds.clamp(&mut plan);
-            }
-            objective.evaluate(&plan)
-        };
-        let mut model = Model::estimate(
-            &mut inside,
-            &self.nominal,
-            &deviations.repeat(self.config.steps),
-            curvature.pairs,
-            rng,
-        );
-
-        if let Some(previous) = &self.hessian {
-            for (new, old) in model.hessian.iter_mut().zip(previous) {
-                *new = (1.0 - curvature.smoothing) * *new + curvature.smoothing * old;
-            }
-        }
-        self.hessian = Some(model.hessian.clone());
-
-        (curvature.usage, model)
-    }
-
-    /// The [`optimal_covariance`] for a rollout cost with the given Hessian plus the implicit
-    /// control cost, with the determinant of the configured independent noise.
-    fn covariance_for(&self, hessian: &[f64]) -> Vec<f64> {
-        let sigma = &self.config.sigma;
-        let n = self.nominal.len();
-        let mut total = hessian.to_vec();
-        for i in 0..n {
-            let deviation = sigma[i % sigma.len()];
-            total[i * n + i] += self.config.lambda / (deviation * deviation);
-        }
-        let mean_log = sigma.iter().map(|&s| libm::log(s)).sum::<f64>() / real(sigma.len());
-
-        optimal_covariance(&total, libm::exp(mean_log))
     }
 
     /// Replaces the plan by the weighted average of the samples, given at least one finite cost,

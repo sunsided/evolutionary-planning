@@ -15,7 +15,9 @@ use evolutionary_planning::de::{Config as DeConfig, De};
 use evolutionary_planning::ga::{Config as GaConfig, Ga, Operators};
 use evolutionary_planning::map_elites::{Config as QdConfig, Grid as QdGrid, MapElites};
 use evolutionary_planning::moead::{Config as MoeadConfig, Moead};
-use evolutionary_planning::mppi::{Config as MppiConfig, Mppi};
+use evolutionary_planning::mppi::{
+    Annealing, Config as MppiConfig, Curvature, Guide, Mppi, Noise, Points,
+};
 use evolutionary_planning::nsga2::{Config as Nsga2Config, Nsga2};
 use evolutionary_planning::nsga3::{Config as Nsga3Config, Nsga3};
 use evolutionary_planning::operators::discrete::{BitFlip, RandomBits};
@@ -51,6 +53,7 @@ fn main() {
     bench_planning(&mut criterion);
     bench_stl(&mut criterion);
     bench_trajectory(&mut criterion);
+    bench_mppi_variants(&mut criterion);
     bench_graph(&mut criterion);
     bench_sas(&mut criterion);
     bench_intersection(&mut criterion);
@@ -377,6 +380,43 @@ fn bench_trajectory(c: &mut Criterion) {
         let mut rng = SplitMix64::new(1);
         b.iter(|| black_box(controller.replan(&mut |u: &Vec<f64>| point_mass(u), &mut rng)));
     });
+}
+
+/// Switches the options of an MPPI variant on.
+type Options = fn(&mut Mppi);
+
+/// The overhead of the MPPI variants: one replan of 20 steps with two controls and about 300
+/// rollouts each.
+fn bench_mppi_variants(c: &mut Criterion) {
+    let variants: [(&str, usize, Options); 5] = [
+        ("noise", 300, |mppi| {
+            mppi.set_noise(Noise::Colored { exponent: 1.0 });
+        }),
+        ("annealing", 75, |mppi| {
+            mppi.set_annealing(Annealing::default());
+        }),
+        ("guide", 134, |mppi| mppi.set_guide(Some(Guide::default()))),
+        ("curvature", 150, |mppi| {
+            mppi.set_curvature(Some(Curvature {
+                pairs: 75,
+                ..Curvature::default()
+            }));
+        }),
+        ("fixed-points", 300, |mppi| mppi.set_points(Points::Fixed)),
+    ];
+    for (name, samples, options) in variants {
+        c.bench_function(&format!("mppi/{name}/20x2-300"), |b| {
+            let mut controller = Mppi::new(MppiConfig {
+                steps: 20,
+                sigma: vec![0.5; 2],
+                samples,
+                ..MppiConfig::default()
+            });
+            options(&mut controller);
+            let mut rng = SplitMix64::new(1);
+            b.iter(|| black_box(controller.replan(&mut |u: &Vec<f64>| point_mass(u), &mut rng)));
+        });
+    }
 }
 
 /// The SAS+ plan GA on a random task (feature `sas-plus`).

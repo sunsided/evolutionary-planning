@@ -74,8 +74,9 @@ impl Proposal {
         }
     }
 
-    /// Replaces the standard normal noise in `sample` by a perturbation and returns its importance correction as a cost: that
-    /// of the sampler's density over this one, and the implicit control cost.
+    /// Replaces the standard normal noise in `sample` by a perturbation and returns its importance
+    /// correction as a cost: that of the sampler's density over this one, and the implicit control
+    /// cost.
     pub(super) fn transform(&self, sampler: &Sampler, sample: &mut [f64]) -> f64 {
         let surprise = dot(sample, sample);
         let along: Vec<f64> = self

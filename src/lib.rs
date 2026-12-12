@@ -16,7 +16,7 @@
 //! | Single objective | [`ga`], [`diffusion`], [`hill_climb`], [`es`], [`cmaes`], [`de`], [`memetic`] |
 //! | Multi objective | [`pareto`], [`nsga2`], [`nsga3`], [`moead`] |
 //! | Quality diversity | [`map_elites`] |
-//! | Planning | [`rhea`], [`stl`], [`trajectory`], [`mppi`], [`graph_path`], `sas` (feature `sas-plus`), [`programmer`], [`gp`] |
+//! | Planning | [`rhea`], [`stl`], [`trajectory`], [`mppi`], [`risk`], [`barrier`], [`graph_path`], `sas` (feature `sas-plus`), [`programmer`], [`gp`] |
 //!
 //! ```mermaid
 //! graph TD
@@ -25,7 +25,7 @@
 //!     single --> memetic
 //!     ops --> multi[pareto, nsga2, nsga3, moead]
 //!     ops --> qd[map_elites]
-//!     single --> planning[rhea, stl, trajectory, mppi, graph_path, sas, programmer, gp]
+//!     single --> planning[rhea, stl, trajectory, mppi, risk, barrier, graph_path, sas, programmer, gp]
 //! ```
 //!
 //! # Example

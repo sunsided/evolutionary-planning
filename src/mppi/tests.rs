@@ -1,6 +1,7 @@
 //! Tests of the MPPI controller: the closed-form optimum of a quadratic cost, the edge cases of
 //! the weights, bounds, smoothing and closed-loop control.
 
+use super::matrix::Lower;
 use super::*;
 use crate::SplitMix64;
 
