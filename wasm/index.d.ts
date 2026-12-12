@@ -419,7 +419,7 @@ export interface HillClimbOptions<S extends Space = Space> extends RunOptions {
   mutation?: Mutation<S>;
   /** Whether a change without a better cost is kept. Default: `true`. */
   acceptEqual?: boolean;
-  /** Starts again after this many failures in a row. Default: never. */
+  /** Starts again after this many failures in a row, at least 1. Default: never. */
   restartAfter?: number;
   /** Where to start. Default: a random genome. */
   start?: GenomeOf<S>;
@@ -452,7 +452,7 @@ export interface CmaEsSettings {
 export interface CmaEsStart extends CmaEsSettings {
   /** The initial step size: about a third of the distance to the optimum. */
   sigma: number;
-  /** The initial covariance matrix, row by row. Default: the identity. */
+  /** The initial covariance matrix, row by row, positive definite. Default: the identity. */
   covariance?: number[];
   /** Stops at this condition number of the covariance matrix. Default: 1e14. */
   maxCondition?: number;

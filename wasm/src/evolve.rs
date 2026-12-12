@@ -344,6 +344,11 @@ pub fn hill_climb(
             .read_genomes("option start", &js_sys::Array::of1(&start))?
             .pop()
     };
+    ensure(
+        settings.restart_after != Some(0),
+        "option restartAfter must be at least 1",
+    )
+    .map_err(raise)?;
     let config = ClimbConfig {
         accept_equal: settings.accept_equal.unwrap_or(true),
         restart_after: settings.restart_after,

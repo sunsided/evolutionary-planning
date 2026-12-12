@@ -9,6 +9,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::bridge::{array, costs, ensure, error, numbers, raise, rows, write};
 use crate::callback::Callback;
+use crate::mppi::check_definite;
 use crate::options::{BoundsInput, Extended, at_least, positive, read_run, read_seeded, set};
 use crate::output::{OutcomeOutput, termination};
 use crate::run::Run;
@@ -46,7 +47,7 @@ impl CmaEsOptions {
             at_least("lambda", lambda, 2)?;
         }
         if let Some(covariance) = &self.covariance {
-            check_covariance(covariance, n)?;
+            check_definite("option covariance", covariance, n)?;
         }
 
         let mut config = Config {
@@ -83,26 +84,6 @@ pub fn check_start(start: &[f64], sigma: f64) -> Result<(), String> {
     )?;
 
     positive("sigma", sigma)
-}
-
-/// Checks the form of a covariance matrix of `n` variables.
-fn check_covariance(covariance: &[f64], n: usize) -> Result<(), String> {
-    ensure(
-        covariance.len() == n * n,
-        &format!(
-            "option covariance must have {n} x {n} values, got {}",
-            covariance.len()
-        ),
-    )?;
-    let symmetric = (0..n).all(|i| {
-        (0..i).all(|j| covariance[i * n + j].to_bits() == covariance[j * n + i].to_bits())
-            && covariance[i * n + i] > 0.0
-    });
-
-    ensure(
-        symmetric,
-        "option covariance must be symmetric with a positive diagonal",
-    )
 }
 
 /// The settings of [`Ipop`].

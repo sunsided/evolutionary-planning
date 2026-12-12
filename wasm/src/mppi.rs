@@ -112,7 +112,11 @@ fn check_symmetric(name: &str, matrix: &[f64], n: usize) -> Result<(), String> {
 
 /// Checks that a covariance or correlation matrix is symmetric and positive definite, by the
 /// Cholesky decomposition that the sampler needs.
-fn check_definite(name: &str, matrix: &[f64], n: usize) -> Result<(), String> {
+///
+/// # Errors
+///
+/// Returns a message with the `name` of the matrix otherwise.
+pub fn check_definite(name: &str, matrix: &[f64], n: usize) -> Result<(), String> {
     check_symmetric(name, matrix, n)?;
 
     let mut factor = vec![0.0; n * n];
