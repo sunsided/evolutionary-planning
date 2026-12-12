@@ -15,5 +15,6 @@ comment:
 ignore:
   - "fuzz/**"
   - "crosscheck/**"
+  - "wasm/**"
   - "**/benches/**"
   - "**/examples/**"

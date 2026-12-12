@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/crates/l/evolutionary-planning)](https://github.com/sunsided/evolutionary-planning#license)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
 
-Evolutionary planning: genetic algorithms, evolution strategies and multi-objective evolutionary search over plans, paths and trajectories. The crate covers the classic toolbox (GA, ES, CMA-ES, differential evolution, NSGA-II, NSGA-III, MOEA/D, MAP-Elites) and connects it to planning: rolling-horizon evolution over a forward model, STL robustness as objective and shield, trajectory re-planning, model predictive path integral control (MPPI), GA path planning on graphs and grids, and a GA over SAS+ plans with plan repair.
+Evolutionary planning: genetic algorithms, evolution strategies and multi-objective evolutionary search over plans, paths and trajectories. The crate covers the toolbox (GA, GLEAM, memetic algorithms, hill climbing, ES, CMA-ES, CR-FM-NES, differential evolution, RADES, genetic programming, NSGA-II, NSGA-III, MOEA/D, MAP-Elites) and connects it to planning: rolling-horizon evolution over a forward model, STL robustness as objective and shield, trajectory re-planning, model predictive path integral control (MPPI), GA path planning on graphs and grids, and a GA over SAS+ plans with plan repair.
 
 `no_std` + `alloc`, `forbid(unsafe_code)`. Every objective is minimised, all randomness comes
 from a caller-provided `rand_core::Rng` (the crate ships `SplitMix64`), and every run takes a
@@ -40,8 +40,10 @@ Enable the `sas-plus` feature for the GA over SAS+ plans.
 Implemented:
 
 - **Core**: operator traits (initialisation, selection, crossover, mutation, repair) with
-  closure adapters and GLEAM-style operator mixes; representations for real vectors (SBX,
-  BLX-α, polynomial, Gaussian, iso+line, Latin hypercube), bit and integer strings,
+  closure adapters and GLEAM-style operator mixes; tournament, truncation, proportional
+  (roulette or stochastic universal sampling), linear ranking and uniform selection;
+  representations for real vectors (SBX, BLX-α, arithmetic, polynomial, Gaussian, iso+line,
+  Latin hypercube), bit and integer strings (one-point, two-point and uniform crossover),
   permutations (PMX, OX, CX, ERX, swap, insertion, inversion, scramble) and GLEAM action
   chains (variable-length, typed, parameterised genes with gene- and chain-level operators);
   budgets, observers, benchmark problems.
@@ -64,9 +66,10 @@ Implemented:
   forward model with shift buffering; finite-trace STL robustness as objective, constraint
   and shield, plus threshold fitting from demonstrations; online trajectory optimisation with
   warm-started CMA-ES; model predictive path integral control (MPPI, the information-theoretic
-  MPC of Williams et al.) with bounds, smoothing and ask/tell, and its variants: low-pass and
-  coloured noise, annealing (DIAL-MPC), guide particles (SVG-MPPI), optimal covariances
-  (CoVO-MPC), variance reduction with quadratic models, and deterministic samples (dsMPPI),
+  MPC of Williams et al.) with bounds, smoothing and ask/tell, and its variants: low-pass
+  (LP-MPPI) and coloured noise, annealing (DIAL-MPC), guide particles (SVG-MPPI), optimal covariances
+  (CoVO-MPC), variance reduction with quadratic models, and deterministic samples with elites and
+  an adaptive temperature and variance (dsMPPI),
   compared at equal rollouts by `cargo run --release --example mppi_variants`; risk-averse
   objectives (conditional value at risk, as in RA-MPPI and DR²-MPPI) and barrier repair
   (Shield-MPPI) for any optimiser; GA path planning on graphs and grids; GA over SAS+ plans with plan
@@ -94,6 +97,13 @@ assert!(outcome.best_cost() <= 1e-10);
 ## Features
 
 - `sas-plus`: the `sas` module, a GA over SAS+ action sequences with plan repair.
+
+## JavaScript and TypeScript
+
+The directory [`wasm`](https://github.com/sunsided/evolutionary-planning/tree/main/wasm#readme) has
+bindings for browsers and Node: every algorithm, compiled to WebAssembly, with TypeScript
+declarations. They are on npm as
+[`@sunsided/evolutionary-planning`](https://www.npmjs.com/package/@sunsided/evolutionary-planning).
 
 ## License
 
