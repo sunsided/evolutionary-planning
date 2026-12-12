@@ -252,6 +252,30 @@ fn respects_bounds() {
     }
 }
 
+/// Costs without a minimum end the run early, before any candidate overflows.
+#[test]
+fn stops_when_diverging() {
+    for d in [1, 5, 80] {
+        let mut objective = |x: &Vec<f64>| {
+            assert!(x.iter().all(|value| value.is_finite()));
+            x[0]
+        };
+        let outcome = CrFmNes::new(alloc::vec![0.0; d], 0.5, Config::default()).minimize(
+            &mut objective,
+            &mut Limits::evaluations(100_000),
+            &mut (),
+            &mut SplitMix64::new(8),
+        );
+
+        assert_eq!(outcome.stop, Stop::Stagnation, "d = {d}");
+        assert!(
+            outcome.stats.evaluations < 20_000,
+            "d = {d}: {:?}",
+            outcome.stats
+        );
+    }
+}
+
 /// Flat costs end the run, and costs without any success do neither panic nor spoil the state.
 #[test]
 fn ends_without_information() {

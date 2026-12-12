@@ -523,7 +523,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 
 - **CR-FM-NES**: the learning rate `c_1` is `0` below five variables, where the formula is negative.
   An update that would make an entry of `D` negative is skipped. The paper has no termination
-  criteria; TolFun and TolX are those of CMA-ES.
+  criteria; TolFun, TolX and TolXUp are those of CMA-ES.
 - **Minimisation everywhere**, including forward models (costs, not rewards).
 - **CMA-ES Figure 7.** Table 1's formulas give weight sums of -0.988, -0.649, -0.424 and
   -0.286 for n = 5, 10, 25, 100 (exactly `-c_1/c_μ`); the figure prints -0.95, -0.63, -0.42,

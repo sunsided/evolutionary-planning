@@ -70,6 +70,10 @@ pub struct Config {
     /// Stop when the standard deviation of every variable is below this. `None` means `1e-12`
     /// times the initial σ.
     pub tol_x: Option<f64>,
+    /// Stop when the standard deviation of a variable exceeds the initial σ by more than this
+    /// factor: the initial σ was far too small, or the run diverges because the costs have no
+    /// minimum. Default `1e4`.
+    pub tol_x_up: f64,
     /// Box bounds, handled in [`CrFmNes::minimize`] as by
     /// [`CmaEs`](crate::cmaes::CmaEs::minimize): the objective is evaluated at the closest point
     /// in the box, and `penalty · ‖x - x_repaired‖²` is added for ranking only. `None` is
@@ -86,6 +90,7 @@ impl Default for Config {
             lambda: None,
             tol_fun: 1e-12,
             tol_x: None,
+            tol_x_up: 1e4,
             bounds: None,
             penalty: 1.0,
         }
@@ -111,6 +116,8 @@ pub struct CrFmNes {
     path_c: Vec<f64>,
     /// The threshold of [`Config::tol_x`].
     tol_x: f64,
+    /// The threshold of [`Config::tol_x_up`], a standard deviation.
+    widest: f64,
     /// The standard normal samples `z`; the second half mirrors the first.
     z: Vec<Vec<f64>>,
     /// The samples before scaling, `y = (I + v vᵀ)^½ z`.
@@ -149,6 +156,7 @@ impl CrFmNes {
         Self {
             params: Parameters::new(d, lambda),
             tol_x: config.tol_x.unwrap_or(1e-12 * sigma),
+            widest: config.tol_x_up * sigma,
             config,
             mean,
             sigma,
@@ -283,7 +291,7 @@ impl CrFmNes {
         self.sigma *= libm::exp(0.5 * p.eta_sigma(length) * growth / real(p.d));
     }
 
-    /// Whether the costs or the variables do not change any more, or the numbers overflowed.
+    /// Whether the costs or the variables do not change any more, or the run diverges.
     fn stagnated(&self, sorted: &[f64]) -> bool {
         let window = 10 + (30 * self.params.d).div_ceil(self.params.lambda);
         let flat = self
@@ -293,7 +301,11 @@ impl CrFmNes {
                 high.max(sorted[sorted.len() - 1]) - low.min(sorted[0]) < self.config.tol_fun
             });
 
-        flat || !self.sigma.is_finite() || self.deviations().all(|value| value < self.tol_x)
+        let finite = self.sigma.is_finite() && self.mean.iter().all(|value| value.is_finite());
+
+        flat || !finite
+            || self.deviations().any(|value| value > self.widest)
+            || self.deviations().all(|value| value < self.tol_x)
     }
 
     /// Minimises `objective` until the budget, convergence or divergence stops the run.
