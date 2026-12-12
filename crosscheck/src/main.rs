@@ -48,6 +48,9 @@ struct Summary {
 
 /// The sphere, the ellipsoid with condition `1e6`, the same one rotated, and Rosenbrock's
 /// function.
+///
+/// The rotation is around the initial mean. CMA-ES starts with a round distribution there, so it
+/// does not notice the rotation: evaluation counts on both ellipsoids follow the same law.
 fn problems(dimension: usize) -> [Problem; 4] {
     let problem = |name, cost, start| Problem {
         name,
@@ -57,7 +60,11 @@ fn problems(dimension: usize) -> [Problem; 4] {
     };
     let rotation = rotation(dimension);
     let rotated = move |x: &[f64]| {
-        let y: Vec<f64> = rotation.iter().map(|axis| dot(axis, x)).collect();
+        let offset: Vec<f64> = x.iter().map(|x| x - 1.0).collect();
+        let y: Vec<f64> = rotation
+            .iter()
+            .map(|axis| 1.0 + dot(axis, &offset))
+            .collect();
         ellipsoid(&y)
     };
 
@@ -221,7 +228,7 @@ mod tests {
 
     /// The median evaluations on the ellipsoid agree with those of pycma 4.6.0 with the same
     /// start, step size, population size and target, over 11 seeds for `n = 20` and 7 for
-    /// `n = 40`.
+    /// `n = 40`. The same medians hold for the rotated one, see [`problems`].
     #[test]
     fn as_fast_as_pycma() {
         for (dimension, expected) in [(20, 12_948.0), (40, 48_435.0)] {

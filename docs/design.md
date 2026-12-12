@@ -217,7 +217,8 @@ handled by penalisation (63) on the repaired point when the caller asks for it. 
 
 The crate `crosscheck/` compares the evaluations to reach a cost of `1e-9` with two independent
 implementations: medians over 11 seeds (pycma: 11, 7 and 5 for the three sizes) from the same
-start, step size and population size.
+start, step size and population size. The rotation is around the start, so it should not change
+the counts.
 
 | Problem | n | this crate | pycma 4.6.0 | fcmaes-core 0.5.0 |
 |---|---|---|---|---|
@@ -225,7 +226,7 @@ start, step size and population size.
 | ellipsoid, condition `1e6` | 20 | 12924 | 12948 | 12900 |
 | ellipsoid | 40 | 48180 | 48435 | 44775 |
 | ellipsoid | 80 | 196163 | 195738 | 163608 |
-| rotated ellipsoid | 80 | 195466 | | 164424 |
+| rotated ellipsoid | 80 | 194531 | | 164084 |
 | Rosenbrock | 40 | 62565 | | 58485 |
 
 pycma uses the weights of the tutorial as well. fcmaes-core has slightly different learning rates
