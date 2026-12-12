@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/sunsided/evolutionary-planning/compare/v0.1.3...v0.1.4) - 2026-12-12
+
+### Added
+
+- Add JavaScript bindings compiled to WebAssembly
+- Add an intersection scene with turning robots
+
+### Changed
+
+- Reject two settings that the bindings let through
+- Publish the JavaScript bindings with each release
+- Check and build the JavaScript bindings in CI
+- Name every algorithm in the README
+- Check the routes of the turning robots in a test
+
 ## [0.1.3](https://github.com/sunsided/evolutionary-planning/compare/v0.1.2...v0.1.3) - 2026-12-12
 
 ### Added
