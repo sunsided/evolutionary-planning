@@ -15,9 +15,11 @@ pr_branch_prefix = "release/"
 # Release PR title is imperative too; the default is "chore: release ...". package/version are
 # set only for a single package or one shared version, hence the guards.
 pr_name = "Release{% if package %} {{ package }}{% endif %}{% if version %} v{{ version }}{% endif %}"
-# Commits are imperative ("Add X", "Fix Y"), not Conventional Commits: map verbs to bumps.
-custom_minor_increment_regex = "^(Add|Introduce|Support|Allow|Implement|Expose)\\b"
-custom_major_increment_regex = "(?m)^BREAKING CHANGE:|^Break\\b"
+# Commits are imperative ("Add X", "Fix Y"), not Conventional Commits: map markers to bumps.
+# In 0.x only a breaking change bumps the minor version; everything else, additions included, is
+# a patch. From 1.0 on, this regex belongs in `custom_major_increment_regex`, and the verbs of
+# the "Added" group below in `custom_minor_increment_regex`.
+custom_minor_increment_regex = "(?m)^BREAKING CHANGE:|^Break\\b"
 # One public crate, so tags are the default "v{{ version }}".
 
 [changelog]
