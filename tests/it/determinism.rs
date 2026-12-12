@@ -7,7 +7,9 @@ use evolutionary_planning::graph_path::{self, Grid};
 use evolutionary_planning::map_elites::{Config as QdConfig, Grid as QdGrid, MapElites};
 use evolutionary_planning::memetic::{Memetic, Rosenbrock};
 use evolutionary_planning::moead::{Config as MoeadConfig, Moead};
-use evolutionary_planning::mppi::{Config as MppiConfig, Mppi};
+use evolutionary_planning::mppi::{
+    Annealing, Config as MppiConfig, Curvature, Guide, ModelUse, Mppi, Noise, Points,
+};
 use evolutionary_planning::nsga3::{Config as Nsga3Config, Nsga3};
 use evolutionary_planning::operators::real::{Bounds, Clamp, Gaussian, Polynomial, Sbx};
 use evolutionary_planning::operators::selection::LinearRanking;
@@ -296,6 +298,40 @@ fn mppi() {
     };
 
     assert_eq!(run(), run());
+}
+
+/// MPPI with all options at once, for both uses of an estimated model.
+#[test]
+fn mppi_with_every_option() {
+    for usage in [ModelUse::Covariance, ModelUse::Proposal] {
+        let run = || {
+            let mut controller = Mppi::new(MppiConfig {
+                steps: 6,
+                samples: 40,
+                ..MppiConfig::default()
+            });
+            controller.set_noise(Noise::Colored { exponent: 1.0 });
+            controller.set_annealing(Annealing::default());
+            controller.set_guide(Some(Guide::default()));
+            controller.set_curvature(Some(Curvature {
+                usage,
+                pairs: 30,
+                ..Curvature::default()
+            }));
+            controller.set_points(Points::Fixed);
+            controller.set_elites(2);
+            controller.set_weight_range(Some((3.0, 8.0)));
+            controller.set_variance_momentum(Some(0.5));
+            let mut rng = SplitMix64::new(7);
+            (0..4)
+                .map(|_| controller.replan(&mut |u: &Vec<f64>| rastrigin(u), &mut rng))
+                .collect::<Vec<_>>()
+        };
+
+        let plans = run();
+        assert_eq!(plans, run());
+        assert!(plans.iter().all(|plan| plan.min_cost.is_finite()));
+    }
 }
 
 /// The SAS+ plan GA.

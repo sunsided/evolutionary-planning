@@ -28,8 +28,9 @@ In scope, grouped by family:
   population-of-one case) over a caller-supplied forward model; finite-trace signal temporal
   logic (STL) robustness as fitness or constraint, plus evolutionary fitting of STL thresholds
   from demonstrations; GA path planning on graphs and grids; online trajectory optimisation
-  with warm-started CMA-ES; model predictive path integral control (MPPI); GA over SAS+ action sequences with plan repair (feature
-  `sas-plus`); a multi-robot intersection benchmark; an evolutionary programmer that evolves
+  with warm-started CMA-ES; model predictive path integral control (MPPI) and its variants; risk-averse
+  objectives and barrier repair for any optimiser; GA over SAS+ action sequences with plan repair
+  (feature `sas-plus`); a multi-robot intersection benchmark; an evolutionary programmer that evolves
   GA configurations; tree-based genetic programming over a caller's operator language.
 
 Out of scope: neural networks or learned world models (the forward model is the caller's),
@@ -80,7 +81,8 @@ Every population run (GA, diffusion, RMHC, ES, CMA-ES, IPOP, DE, RADES, NSGA-II/
 MOEA/D, MAP-Elites, the SAS+ and path solvers) takes a `search_core::Budget<Stats>`;
 `Limits` (evaluations, generations, target cost) implements it, and so does any `FnMut(&Stats) -> bool`, which lets a `std` caller add a
 deadline. Planners that work per decision take a plain evaluation count instead: RHEA
-(`Config::evaluations` per decision), the online trajectory optimiser and MPPI (per replan), STL
+(`Config::evaluations` per decision), the online trajectory optimiser (per replan), MPPI (samples per stage, plus those of a guide
+or an estimated model), STL
 fitting and the evolutionary programmer (per run). The budget is asked **before every
 objective evaluation**, so a limit of `n`
 evaluations performs exactly `n`. When a budget stops a run in the middle of a generation the
@@ -103,7 +105,7 @@ graph TD
     memetic[memetic: local search, HyGLEAM adaptation]
     multi[pareto, nsga2, nsga3, moead]
     qd[map_elites]
-    bridges[rhea, stl, trajectory, mppi, graph_path, sas, programmer, gp]
+    bridges[rhea, stl, trajectory, mppi, risk, barrier, graph_path, sas, programmer, gp]
     problems[problems: benchmarks, intersection]
     core --> ops --> single --> memetic
     ops --> multi
@@ -296,6 +298,67 @@ separate from `OnlineOptimizer` because the state it carries (a plan, no covaria
 result (an average that was never evaluated, not the best sample) differ. `Plan` therefore
 reports the cheapest sample's cost and the effective sample size, the number to tune `λ` by.
 
+#### Variants
+
+The published variants of MPPI change where the samples come from, so they are options of one
+controller and not types of their own. The order within one `replan`:
+
+```mermaid
+graph LR
+    shift[shift plan, elites, Hessian] --> guide[guide particles]
+    guide --> model[estimate model]
+    model --> ask[ask: noise, points, elites]
+    ask --> tell[tell: average, adapt]
+    tell -->|next stage| model
+    tell --> done[plan]
+    done --> repair[barrier repair, by the caller]
+```
+
+The noise is `L z` with `z` standard normal (random, or a fixed point set). `L` is the product of
+a deviation per value, a correlation between controls, a correlation over time and the annealing
+scale, or a factor of one covariance for the whole plan.
+
+**What the weights correct.** The target stays the one of the configuration: the caller's cost plus
+`λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)` with `Σ` from `sigma` and the control correlation, and `ũ` the reference
+or `αu`. Time correlation, annealing and custom covariances only change the sampling. Samples then
+carry the gradient of that control cost at the plan, `λ (û - ũ)ᵀ Σ⁻¹ v`. With `S = Σ` this is the
+exact importance weight of the paper; for any other sampling covariance `S` it keeps the fixed
+point of the updates when the cost is quadratic. The alternatives are worse: the exact ratio of
+`N(û, S)` and `N(ũ, Σ)` leaves few effective samples in plan-sized dimensions, and letting `Σ`
+follow `S` would change what is optimal whenever a variant adapts its noise. With
+`persistence = 1` and no reference the weights depend on the rollout cost alone, as in DIAL-MPC,
+LP-MPPI and CoVO-MPC.
+
+**Models.** `Proposal` works in the coordinates `z`, where the precisions are `1 + h/λ` with the
+eigenvalues `h ≥ 0` of `LᵀHL`, so a narrow or strongly correlated sampler does not hurt.
+
+**Which one helps.** At equal rollouts, over 100 seeds (`examples/mppi_variants.rs`, mean
+closed-loop cost; settings not tuned per task):
+
+| | pendulum, 60 | 300 | obstacles, 60 | 300 |
+|---|---|---|---|---|
+| plain MPPI | 87.1 | 81.1 | 1.6 | 1.5 |
+| low-pass noise | 76.9 | 75.1 | 1.7 | 1.6 |
+| coloured noise | 73.6 | 73.1 | 1.6 | 1.4 |
+| annealing | 90.3 | 81.6 | 1.4 | 1.1 |
+| optimal covariance, estimated Hessian | 103.7 | 80.2 | 2.6 | 2.3 |
+| variance reduction | 81.1 | 81.2 | 4.5 | 5.4 |
+| guide particle | 118.3 | 81.3 | 2.6 | 1.5 |
+| dsMPPI | 75.6 | 74.7 | 1.3 | 1.1 |
+| CMA-ES (`trajectory`, `min_sigma = 0.5`) | 82.6 | 78.2 | 1.2 | 0.8 |
+
+Methods that fit a quadratic model need a smooth cost: on an ill-conditioned quadratic, variance
+reduction is far ahead of plain MPPI, but a collision penalty has no useful Hessian. Guides pay off where the
+average of good plans is bad. Of the parts of dsMPPI, smooth noise alone gives nearly the whole
+gain on the pendulum.
+
+#### Risk and barriers
+
+`risk::RiskAverse` is an `Objective`, and `barrier` works on any control sequence, because neither
+needs to know the optimiser. Scenarios come from a `SplitMix64` inside the objective, seeded by
+the caller: `Objective::evaluate` has no generator, and common scenarios must repeat for every
+candidate.
+
 ### Graph and grid paths
 
 Genome: a simple path (no repeated vertex) from start to goal in a caller graph. Init:
@@ -376,6 +439,12 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   of base distribution and exploring fraction; the limits of small and large temperatures;
   failed rollouts; bounds; the published Savitzky-Golay weights; a point mass that follows a
   moving target.
+- MPPI variants: the same closed form under correlated covariances, arbitrary references, wrong
+  models and exploring samples; equal weights for an exact model; the plans of the default
+  configuration pinned; every schedule, filter, fit and adaptation against values by hand; and
+  each variant against plain MPPI at equal rollouts over 20 seeds on a problem it is meant for.
+- Risk: the conditional value at risk against its variational definition, the ambiguity margin as a
+  tight bound. Barriers: repair never makes a plan worse, and reduces exits from the safe set.
 - STL: every operator by hand, robustness sign against brute-force Boolean semantics, and an
   NSGA-II front under an STL constraint that satisfies it.
 - GLEAM chains: a diffusion-model run evolves a typed move/turn program to a target.
@@ -410,6 +479,23 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   paper's section on control smoothing), not only the update (its Algorithm 1). The plan is
   clamped after each update, which the paper leaves to the dynamics, so it cannot drift away
   from the bounds.
+- **LP-MPPI, coloured noise**: the noise is sampled through a Cholesky factor of its
+  autocorrelation, not by filtering, so it is stationary from the first step and `sigma` is its
+  deviation after the filter. Coloured noise uses the harmonics of twice the horizon, since those
+  of the horizon make the first and the last step neighbours.
+- **CoVO-MPC, variance-reduced MPPI**: the Hessian is estimated by a least-squares fit to mirrored
+  pairs of rollouts. The average of cost times noise in the variance-reduction paper made the updates diverge on a
+  quadratic of condition number 1000. The mean of the model-based proposal is limited to three
+  deviations of the sampler; the weights stay exact. Smoothing applies to the Hessian, not to all
+  sampling parameters.
+- **SVG-MPPI**: no kernel or prior terms, as in the paper. The gradient is preconditioned with the
+  sampling covariance, and the update samples around the chosen particle.
+- **dsMPPI**: the fixed points are a mirrored Latin hypercube with normal quantiles instead of the
+  optimised set of the paper, which takes a numerical optimisation per size and dimension. The mean has no
+  momentum.
+- **RA-MPPI, DR²-MPPI**: one objective with one penalty per loss covers both; obstacles and signed
+  clearances stay with the caller.
+- **Shield-MPPI**: gradients are finite differences, and the step halves when it does not help.
 - **EvoPlan**: no LLM. STL constraints are fitted by CMA-ES over the thresholds of a
   caller-supplied template, not by program edits over a grammar.
 - **Evolutionary Programmer**: an 18-bit genome over this crate's operator library instead of
@@ -430,6 +516,16 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 | Olesen, Nguyen, Palm, Risi, *Evolutionary Planning in Latent Space* (arXiv:2011.11293) | RMHC over a forward model, shift buffering, undiscounted return | `rhea`, `hill_climb` | the model is the caller's (no VAE/MDRNN); costs instead of rewards |
 | Yue et al., *Evolutionary-Based Online Motion Planning Framework for Quadruped Robot Jumping* (arXiv:2309.07633) | DE with Latin hypercube initialisation, pre-motion warm-start library with a distance threshold | `de`, `trajectory` | the paper's DE is implemented; its warm-start library is additionally used with CMA-ES for online trajectory re-planning (the brief asked for ES); no centroidal dynamics |
 | Williams, Drews, Goldfain, Rehg, Theodorou, *Information Theoretic Model Predictive Control: Theory and Applications to Autonomous Driving* (arXiv:1707.02342) | Algorithms 1 and 2: importance-weighted control updates, base distribution, exploring samples, clamped controls, Savitzky-Golay smoothing, receding horizon | `mppi` | exact importance weights for exploring samples, diagonal `Σ`; no GPU rollouts (ask/tell instead) |
+| Xue et al., *Full-Order Sampling-Based MPC for Torque-Level Locomotion Control via Diffusion-Style Annealing* (arXiv:2409.15610) | annealing over stages and the horizon (eq. 7) | `mppi::Annealing` | none |
+| Kicki, *LP-MPPI: Low-Pass Filtering for Efficient Model Predictive Path Integral Control* (arXiv:2503.11717) | Butterworth-filtered noise | `mppi::Noise` | stationary noise from its autocorrelation |
+| Vlahov et al., *Low Frequency Sampling in Model Predictive Path Integral Control* (arXiv:2404.03094) | noise with a power-law spectrum | `mppi::Noise` | no correlation between the ends of the plan |
+| Yi et al., *CoVO-MPC: Theoretical Analysis of Sampling-based MPC and Optimal Covariance Design* (arXiv:2401.07369) | optimal sampling covariance | `mppi::optimal_covariance` | least-squares Hessian if estimated |
+| Honda et al., *Stein Variational Guided Model Predictive Path Integral Control* (arXiv:2309.11040) | guide particles, fitted deviations | `mppi::Guide` | preconditioned steps |
+| Schramm et al., *Variance-Reduced Model Predictive Path Integral via Quadratic Model Approximation* (arXiv:2602.03639) | sampling from the solution of a quadratic model | `mppi::Model` | least-squares model, limited mean |
+| Walker et al., *Smooth Sampling-Based Model Predictive Control Using Deterministic Samples* (arXiv:2601.03893) | fixed points with permuted dimensions, elites, adaptive temperature and variances | `mppi::Points` and options of `Mppi` | Latin hypercube instead of optimised points |
+| Yin, Zhang, Tsiotras, *Risk-Aware Model Predictive Path Integral Control Using Conditional Value-at-Risk* (arXiv:2209.12842) | penalty on the conditional value at risk of disturbed rollouts | `risk` | common scenarios by default |
+| Beklaryan et al., *DR²-MPPI: Distributionally Robust Risk-Aware Model Predictive Path Integral Control* (arXiv:2611.37322) | margin for a Wasserstein ball, risk per step | `risk::Ambiguity` | clearances from the caller |
+| Yin et al., *Shield Model Predictive Path Integral* (arXiv:2302.11719) | barrier cost and local repair | `barrier` | finite differences, halving steps |
 | Lou, Ding, Wu, *Evolutionary Programmer* (arXiv:2204.02970) | GA over a bit-string encoding of operator choices and parameters; linear ranking 0.8..1.2 | `programmer`, `gp` | smaller operator library (our GA's operators), graph path planning instead of UAV splines; tree GP over planning programs added as the program-evolution counterpart |
 | Nukapotula et al., *EvoPlan* (arXiv:2607.06724) | STL robustness as constraint and shield; mining score for STL from D+/D−; fitness cascade (valid plans best, invalid ranked by executable fraction) | `stl`, `sas` | no LLM; threshold fitting of a template instead of LLM program edits |
 | Parque, *A Hybrid Evolutionary Approach for Multi Robot Coordinated Planning at Intersections* (arXiv:2412.01082) | RADES (eqs. 5–11), lattice roadmaps parameterised by `(b_i, h_i)` | `de::rades`, `problems::intersection` | prioritised space-time search instead of dRRT* |

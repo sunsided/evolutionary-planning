@@ -21,7 +21,7 @@ Part of the [planning and search crates](https://sunsided.github.io/planning-and
 ## Who this is for
 
 - Robotics and control engineers who optimise trajectories or motion parameters online, where the objective is a black box or a simulation and gradients are not available.
-- Anyone looking for sampling-based model predictive control: MPPI steers a vehicle, drone or arm in closed loop from nothing but a simulation of its dynamics and a cost, and its rollouts can be evaluated in parallel.
+- Anyone looking for sampling-based model predictive control: MPPI steers a vehicle, drone or arm in closed loop from nothing but a simulation of its dynamics and a cost, and its rollouts can be evaluated in parallel. Options cover the published variants for smoother controls, fewer rollouts, obstacles and rare disturbances.
 - Game AI and simulation developers who plan with rolling-horizon evolution over their own forward model, or who need a robustness score for temporal-logic (STL) requirements.
 - People with several competing objectives (time, energy, risk) who want a Pareto front from NSGA-II, NSGA-III or MOEA/D instead of a hand-tuned weighted sum.
 - Researchers who want reproducible, budget-exact runs of the reference algorithms on embedded or `no_std` targets.
@@ -62,7 +62,12 @@ Implemented:
   forward model with shift buffering; finite-trace STL robustness as objective, constraint
   and shield, plus threshold fitting from demonstrations; online trajectory optimisation with
   warm-started CMA-ES; model predictive path integral control (MPPI, the information-theoretic
-  MPC of Williams et al.) with bounds, smoothing and ask/tell; GA path planning on graphs and grids; GA over SAS+ plans with plan
+  MPC of Williams et al.) with bounds, smoothing and ask/tell, and its variants: low-pass and
+  coloured noise, annealing (DIAL-MPC), guide particles (SVG-MPPI), optimal covariances
+  (CoVO-MPC), variance reduction with quadratic models, and deterministic samples (dsMPPI),
+  compared at equal rollouts by `cargo run --release --example mppi_variants`; risk-averse
+  objectives (conditional value at risk, as in RA-MPPI and DR²-MPPI) and barrier repair
+  (Shield-MPPI) for any optimiser; GA path planning on graphs and grids; GA over SAS+ plans with plan
   repair, validated against `sas_plus::Task::validate_plan` (feature `sas-plus`); a
   multi-robot intersection benchmark (`cargo run --release --example intersection`); an
   evolutionary programmer that evolves path-planning GAs; tree-based genetic programming over

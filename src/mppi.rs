@@ -25,6 +25,26 @@
 //!     advance --> plan
 //! ```
 //!
+//! # Variants
+//!
+//! The options of [`Mppi`] turn it into most of the published variants, and can be combined:
+//!
+//! | Option | Method | Helps when |
+//! |---|---|---|
+//! | [`Mppi::set_noise`] | LP-MPPI, coloured noise | the system has inertia, or the controls chatter |
+//! | [`Mppi::set_annealing`] | DIAL-MPC | one noise level is too wide to settle or too narrow to escape |
+//! | [`Mppi::set_guide`] | SVG-MPPI | the average of good plans is bad, as with an obstacle ahead |
+//! | [`Mppi::set_covariance`], [`optimal_covariance`] | CoVO-MPC | the Hessian of a smooth cost is known |
+//! | [`Mppi::set_curvature`], [`Mppi::ask_with_model`] | variance-reduced MPPI | the cost is smooth and ill-conditioned |
+//! | [`Mppi::set_points`], [`Mppi::set_elites`], [`Mppi::set_weight_range`], [`Mppi::set_variance_momentum`] | dsMPPI | there are only a few dozen rollouts |
+//! | [`Mppi::repair`] with [`barrier`](crate::barrier) | Shield-MPPI | the plan must slow down before a border |
+//! | [`RiskAverse`](crate::risk::RiskAverse) objective | RA-MPPI, DR²-MPPI | rare disturbances are expensive |
+//!
+//! Smooth noise is the first one to try: it costs no rollouts. The example `mppi_variants`
+//! compares them with each other and with CMA-ES at equal numbers of rollouts.
+//!
+//! # Running it
+//!
 //! [`Mppi::replan`] runs the whole loop for a serial objective. To evaluate the rollouts in
 //! parallel, call [`Mppi::ask`], cost the candidates on threads or a GPU, and hand the costs
 //! to [`Mppi::tell`].
@@ -65,7 +85,29 @@ use rand_core::Rng;
 
 use crate::operators::real::Bounds;
 use crate::trajectory::shift_controls;
-use crate::{Objective, sanitize, standard_normal};
+use crate::{ranking, sanitize};
+
+use self::model::shift_hessian;
+use self::points::fill;
+use self::proposal::Proposal;
+use self::sampler::Sampler;
+
+pub use self::annealing::Annealing;
+pub use self::guide::Guide;
+pub use self::model::{Curvature, Model, ModelUse, optimal_covariance};
+pub use self::noise::Noise;
+pub use self::points::Points;
+
+mod annealing;
+mod guide;
+pub(crate) mod matrix;
+mod model;
+mod noise;
+mod options;
+mod points;
+mod proposal;
+mod replan;
+mod sampler;
 
 /// Parameters of an [`Mppi`] controller.
 #[derive(Debug, Clone, PartialEq)]
@@ -76,7 +118,7 @@ pub struct Config {
     /// length is the number of controls per step.
     pub sigma: Vec<f64>,
     /// Rollouts per update, at least `1`: exactly the number of objective evaluations of one
-    /// [`Mppi::replan`].
+    /// [`Mppi::replan`], unless an option adds updates ([`Mppi::set_annealing`]).
     pub samples: usize,
     /// The temperature `λ > 0`, in units of the cost. Small values follow the cheapest
     /// samples, large values average over many; tune it with [`Plan::effective_samples`].
@@ -181,7 +223,13 @@ pub struct Plan {
     /// The new control sequence, `steps × controls` values, step-major, inside the bounds. It is
     /// an average of samples and has not been evaluated itself.
     pub controls: Vec<f64>,
-    /// The cost of the cheapest sampled rollout as returned by the objective; `+∞` if every
+    /// The cheapest candidate of the control period, the one that [`Plan::min_cost`] belongs to;
+    /// `controls` if every rollout failed. Candidates are the samples of all stages and the end
+    /// of the best guide particle, but not the rollouts that only estimate a gradient or a model.
+    /// Executing it instead of the average avoids averages of incompatible plans, at the price of
+    /// its noise.
+    pub best: Vec<f64>,
+    /// The cost of [`Plan::best`] as returned by the objective; `+∞` if every
     /// rollout failed, in which case `controls` is the unchanged previous plan. This is not the
     /// cost of `controls`.
     pub min_cost: f64,
@@ -210,9 +258,39 @@ pub struct Mppi {
     bounds: Option<Bounds>,
     /// The current plan and centre of the sampling distribution, always inside the bounds.
     nominal: Vec<f64>,
+    /// The sequence that control effort is measured from, instead of a fraction of the plan.
+    reference: Option<Vec<f64>>,
+    /// The distribution of the perturbations.
+    sampler: Sampler,
+    /// The updates of one control period.
+    annealing: Annealing,
+    /// Moving the plan into one mode of the cost at the start of every [`Mppi::replan`].
+    guide: Option<Guide>,
+    /// Estimating a model of the cost before every update of [`Mppi::replan`].
+    curvature: Option<Curvature>,
+    /// The Hessian estimated last, for the current plan.
+    hessian: Option<Vec<f64>>,
+    /// The number of updates since the period began, at most the last stage.
+    stage: usize,
+    /// Where the noise of the samples comes from.
+    points: Points,
+    /// The points of [`Points::Fixed`], one for every sample around the plan but the elites.
+    fixed: Vec<Vec<f64>>,
+    /// How many of the best sequences are sampled again in the next update.
+    elite_count: usize,
+    /// Those sequences, best first.
+    elites: Vec<Vec<f64>>,
+    /// The range of the summed relative weights that the temperature is adapted to.
+    weight_range: Option<(f64, f64)>,
+    /// The temperature that the caller configured last.
+    base_lambda: f64,
+    /// The weight of the old variances in the new ones, if the noise adapts to the samples.
+    variance_momentum: Option<f64>,
     /// The sampled sequences before clamping: the importance weights and the average are defined
     /// on these.
     samples: Vec<Vec<f64>>,
+    /// The importance correction of every sample, as a cost to add to its rollout cost.
+    corrections: Vec<f64>,
     /// The sampled sequences inside the bounds: what the caller evaluates.
     candidates: Vec<Vec<f64>>,
     /// The last executed controls, oldest first, at most [`Config::smoothing`] steps: the past
@@ -238,9 +316,24 @@ impl Mppi {
         let n = config.steps * config.sigma.len();
         let empty = alloc::vec![alloc::vec![0.0; n]; config.samples];
         let mut mppi = Self {
+            sampler: Sampler::independent(&config.sigma, config.steps),
+            corrections: alloc::vec![0.0; config.samples],
+            base_lambda: config.lambda,
             config,
             bounds,
             nominal: alloc::vec![0.0; n],
+            reference: None,
+            annealing: Annealing::NONE,
+            guide: None,
+            curvature: None,
+            hessian: None,
+            stage: 0,
+            points: Points::Random,
+            fixed: Vec::new(),
+            elite_count: 0,
+            elites: Vec::new(),
+            weight_range: None,
+            variance_momentum: None,
             samples: empty.clone(),
             candidates: empty,
             executed: Vec::new(),
@@ -272,18 +365,12 @@ impl Mppi {
     ///
     /// Panics if `controls` does not hold `steps × controls` finite values.
     pub fn set_nominal(&mut self, controls: Vec<f64>) {
-        assert_eq!(
-            controls.len(),
-            self.nominal.len(),
-            "a plan has steps × controls values"
-        );
-        assert!(
-            controls.iter().all(|u| u.is_finite()),
-            "controls must be finite"
-        );
+        self.assert_plan(&controls);
         self.nominal = controls;
         self.clamp_nominal();
+        self.restore_deviations();
         self.asked = false;
+        self.stage = 0;
         self.stale = false;
     }
 
@@ -291,6 +378,9 @@ impl Mppi {
     pub fn reset(&mut self) {
         self.set_nominal(alloc::vec![0.0; self.nominal.len()]);
         self.executed.clear();
+        self.reference = None;
+        self.hessian = None;
+        self.elites.clear();
     }
 
     /// Moves the plan on by one control period, after its first control was executed: every
@@ -309,35 +399,92 @@ impl Mppi {
         self.executed.drain(..excess);
 
         self.nominal = shift_controls(&self.nominal, per_step);
+        self.reference = self
+            .reference
+            .as_ref()
+            .map(|reference| shift_controls(reference, per_step));
+        for elite in &mut self.elites {
+            *elite = shift_controls(elite, per_step);
+        }
+        self.hessian = self
+            .hessian
+            .as_ref()
+            .map(|hessian| shift_hessian(hessian, self.nominal.len(), per_step));
+        self.restore_deviations();
         self.asked = false;
+        self.stage = 0;
         self.stale = false;
     }
 
     /// Samples [`Config::samples`] control sequences to roll out from the current state. They
     /// are independent, so their costs can be computed in any order or in parallel.
     pub fn ask<R: Rng + ?Sized>(&mut self, rng: &mut R) -> &[Vec<f64>] {
+        self.sampler.scales = self.annealing.scales(self.stage, self.config.steps);
         let around_plan = self.config.plan_samples();
-        let per_step = self.config.sigma.len();
-        for (k, (sample, candidate)) in self
-            .samples
-            .iter_mut()
-            .zip(&mut self.candidates)
-            .enumerate()
-        {
-            for (i, v) in sample.iter_mut().enumerate() {
-                let mean = if k < around_plan {
-                    self.nominal[i]
-                } else {
-                    0.0
-                };
-                *v = mean + self.config.sigma[i % per_step] * standard_normal(rng);
-            }
+        let effort = self.effort_gradient(&self.nominal);
+        // The plan in the coordinates of the noise: `û = L y`.
+        let whitened = (around_plan < self.config.samples).then(|| {
+            let mut plan = self.nominal.clone();
+            self.sampler.whiten(&mut plan);
+            plan
+        });
 
-            candidate.copy_from_slice(sample);
-            if let Some(bounds) = &self.bounds {
-                bounds.clamp(candidate);
+        fill(&mut self.samples[self.elite_count..], &self.fixed, rng);
+        for (k, sample) in self.samples.iter_mut().enumerate() {
+            let exploring = whitened.as_ref().filter(|_| k >= around_plan);
+            let mut correction = exploring.map_or(0.0, |plan| {
+                self.config.lambda * (0.5 * dot(plan, plan) - dot(plan, sample))
+            });
+
+            self.sampler.color(sample);
+            if exploring.is_none() {
+                add(sample, &self.nominal);
             }
+            correction += dot(&effort, sample);
+            self.corrections[k] = correction;
         }
+        self.insert_elites(&effort);
+        self.clamp_candidates();
+        self.asked = true;
+
+        &self.candidates
+    }
+
+    /// Samples like [`Mppi::ask`], but around the solution of `model`: variance-reduced MPPI
+    /// (Schramm et al., 2026).
+    ///
+    /// For a quadratic cost the optimal distribution is a Gaussian in closed form. The samples
+    /// are drawn from the one for `model`, and their weights only correct what the model misses.
+    /// The update converges to the same plan as without a model, from fewer samples the better
+    /// the model fits; if it is exact, all weights are equal. Directions of negative curvature
+    /// are treated as flat. There are no exploring samples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dimensions of `model` do not match the plan or it is not finite.
+    pub fn ask_with_model<R: Rng + ?Sized>(&mut self, model: &Model, rng: &mut R) -> &[Vec<f64>] {
+        self.assert_plan(&model.center);
+        self.assert_plan(&model.gradient);
+        assert_square_symmetric(&model.hessian, self.nominal.len());
+        self.sampler.scales = self.annealing.scales(self.stage, self.config.steps);
+
+        let effort = self.effort_gradient(&self.nominal);
+        let gradient = model.gradient_at(&self.nominal);
+        let proposal = Proposal::new(
+            &self.sampler,
+            &gradient,
+            &effort,
+            &model.hessian,
+            self.config.lambda,
+        );
+        fill(&mut self.samples[self.elite_count..], &self.fixed, rng);
+        let effort_of_plan = dot(&effort, &self.nominal);
+        for (sample, correction) in self.samples.iter_mut().zip(&mut self.corrections) {
+            *correction = effort_of_plan + proposal.transform(&self.sampler, sample);
+            add(sample, &self.nominal);
+        }
+        self.insert_elites(&effort);
+        self.clamp_candidates();
         self.asked = true;
 
         &self.candidates
@@ -357,112 +504,176 @@ impl Mppi {
         assert!(self.asked, "tell without ask");
         assert_eq!(costs.len(), self.samples.len(), "one cost per candidate");
         self.asked = false;
+        self.stage = (self.stage + 1).min(self.annealing.stages - 1);
 
         let costs: Vec<f64> = costs.iter().map(|&c| sanitize(c)).collect();
-        let effective_samples = self.weights(&costs).map_or(0.0, |weights| {
-            self.nominal = self.average(&weights);
-            self.smooth();
-            self.clamp_nominal();
+        let order = ranking(&costs);
+        let min_cost = costs[order[0]];
+        if min_cost == f64::INFINITY {
+            return Plan {
+                controls: self.nominal.clone(),
+                best: self.nominal.clone(),
+                min_cost,
+                effective_samples: 0.0,
+                per_step: self.config.sigma.len(),
+            };
+        }
 
-            1.0 / weights.iter().map(|w| w * w).sum::<f64>()
-        });
+        self.elites = order[..self.elite_count]
+            .iter()
+            .map(|&k| self.candidates[k].clone())
+            .collect();
+        let effective_samples = self.average(&costs);
 
         Plan {
             controls: self.nominal.clone(),
-            min_cost: costs.iter().copied().fold(f64::INFINITY, f64::min),
+            best: self.candidates[order[0]].clone(),
+            min_cost,
             effective_samples,
             per_step: self.config.sigma.len(),
         }
     }
 
-    /// Plans one control period: shifts the previous plan by one step, if there is one, and
-    /// updates it with exactly [`Config::samples`] evaluations of `objective`, which rolls a
-    /// control sequence out from the current state.
-    pub fn replan<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
-    where
-        O: Objective<Vec<f64>> + ?Sized,
-        R: Rng + ?Sized,
-    {
-        if self.stale {
-            self.advance();
-        }
-
-        let costs: Vec<f64> = self
-            .ask(rng)
-            .iter()
-            .map(|candidate| objective.evaluate(candidate))
-            .collect();
-        let plan = self.tell(&costs);
-        self.stale = true;
-
-        plan
-    }
-
-    /// The normalised importance weights of the samples, or `None` if every cost is `+∞`.
-    /// Subtracting the minimum first keeps the exponentials in range.
-    fn weights(&self, costs: &[f64]) -> Option<Vec<f64>> {
-        let around_plan = self.config.plan_samples();
+    /// Replaces the plan by the weighted average of the samples, given at least one finite cost,
+    /// adapts the noise and the temperature, and returns the effective sample size.
+    fn average(&mut self, costs: &[f64]) -> f64 {
         let totals: Vec<f64> = costs
             .iter()
-            .zip(&self.samples)
-            .enumerate()
-            .map(|(k, (cost, sample))| cost + self.importance_cost(sample, k < around_plan))
+            .zip(&self.corrections)
+            .map(|(cost, correction)| cost + correction)
             .collect();
-        let min = totals.iter().copied().fold(f64::INFINITY, f64::min);
-        if min == f64::INFINITY {
-            return None;
-        }
+        let Some((weights, sum)) = softmin(&totals, self.config.lambda) else {
+            return 0.0;
+        };
 
-        // The minimum itself is special-cased so that a cost of -∞ does not produce a NaN.
-        let mut weights: Vec<f64> = totals
-            .iter()
-            .map(|&total| {
-                if total <= min {
-                    1.0
-                } else {
-                    libm::exp(-(total - min) / self.config.lambda)
-                }
-            })
-            .collect();
-        let sum: f64 = weights.iter().sum();
-        for weight in &mut weights {
-            *weight /= sum;
+        self.nominal = weighted_mean(&weights, &self.samples);
+        if let Some(momentum) = self.variance_momentum {
+            self.adapt_deviations(&weights, momentum);
         }
+        if let Some(range) = self.weight_range {
+            let finite = costs.iter().filter(|cost| cost.is_finite()).count();
+            self.adapt_lambda(range, sum, finite);
+        }
+        self.smooth();
+        self.clamp_nominal();
 
-        Some(weights)
+        1.0 / dot(&weights, &weights)
     }
 
-    /// The correction, as a cost, for sampling around `û` (the plan or zero) instead of the base
-    /// controls `ũ = α · plan`: `λ ((û - ũ)ᵀ Σ⁻¹ v - ½ ûᵀ Σ⁻¹ û)`, the negative log density
-    /// ratio of the two Gaussians times `λ`, up to a constant shared by all samples.
-    fn importance_cost(&self, sample: &[f64], around_plan: bool) -> f64 {
+    /// Moves the temperature by one step if the summed relative weights are outside `(low, high)`.
+    fn adapt_lambda(&mut self, (low, high): (f64, f64), sum: f64, finite: usize) {
+        /// How far the temperature may move from the configured one, as a factor. Equal costs
+        /// would otherwise shrink it without end.
+        const SPAN: f64 = 1e6;
+
+        let lambda = self.config.lambda;
+        let wanted = if sum > high {
+            0.9 * lambda
+        } else if sum < low && real(finite) >= low {
+            1.2 * lambda
+        } else {
+            // With fewer successful rollouts than `low`, no temperature reaches the range.
+            lambda
+        };
+        self.config.lambda = wanted.clamp(self.base_lambda / SPAN, self.base_lambda * SPAN);
+    }
+
+    /// Moves the variances of the noise towards those of the weighted samples around their mean,
+    /// the new plan.
+    fn adapt_deviations(&mut self, weights: &[f64], momentum: f64) {
+        /// The smallest deviation as a fraction of the configured one. A single sample with all
+        /// the weight has none.
+        const FLOOR: f64 = 1e-3;
+
         let per_step = self.config.sigma.len();
-        let sum: f64 = sample
-            .iter()
-            .zip(&self.nominal)
-            .enumerate()
-            .map(|(i, (v, plan))| {
-                let sigma = self.config.sigma[i % per_step];
-                let mean = if around_plan { *plan } else { 0.0 };
-                let base = self.config.persistence * plan;
-
-                ((mean - base) * v - 0.5 * mean * mean) / (sigma * sigma)
-            })
-            .sum();
-
-        self.config.lambda * sum
+        for (i, deviation) in self.sampler.deviations.iter_mut().enumerate() {
+            let scale = self.sampler.scales[i / per_step];
+            let variance: f64 = weights
+                .iter()
+                .zip(&self.samples)
+                .map(|(weight, sample)| {
+                    let offset = (sample[i] - self.nominal[i]) / scale;
+                    weight * offset * offset
+                })
+                .sum();
+            let mixed = momentum * *deviation * *deviation + (1.0 - momentum) * variance;
+            *deviation = libm::sqrt(mixed).max(FLOOR * self.config.sigma[i % per_step]);
+        }
     }
 
-    /// The weighted average of the samples.
-    fn average(&self, weights: &[f64]) -> Vec<f64> {
-        let mut mean = alloc::vec![0.0; self.nominal.len()];
-        for (weight, sample) in weights.iter().zip(&self.samples) {
-            for (m, v) in mean.iter_mut().zip(sample) {
-                *m += weight * v;
+    /// Returns to the configured deviations, after the noise was adapted within a period.
+    fn restore_deviations(&mut self) {
+        self.sampler.deviations = self.config.sigma.repeat(self.config.steps);
+    }
+
+    /// Puts the best sequences of the last update in the place of the first samples.
+    fn insert_elites(&mut self, effort: &[f64]) {
+        for k in 0..self.elite_count {
+            let elite = self.elites.get(k).unwrap_or(&self.nominal);
+            self.samples[k].copy_from_slice(elite);
+            self.corrections[k] = dot(effort, elite);
+        }
+    }
+
+    /// The gradient `λ Σ⁻¹ (center - ũ)` at `center` of the implicit control cost
+    /// `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)`, where `ũ` is the reference or a fraction of the plan and `Σ`
+    /// is the covariance given by the configuration, whatever the sampler uses.
+    ///
+    /// Weighting the samples by `exp(-gradient · v / λ)` is the exact importance weight when
+    /// sampling with `Σ`. For any other covariance it is the gradient step that keeps the fixed
+    /// point of the updates when the cost is quadratic.
+    fn effort_gradient(&self, center: &[f64]) -> Vec<f64> {
+        let sigma = &self.config.sigma;
+        let per_step = sigma.len();
+        let base = |i: usize| {
+            self.reference.as_ref().map_or_else(
+                || self.config.persistence * self.nominal[i],
+                |reference| reference[i],
+            )
+        };
+        let mut gradient: Vec<f64> = (0..center.len())
+            .map(|i| (center[i] - base(i)) / sigma[i % per_step])
+            .collect();
+
+        if let Some(controls) = &self.sampler.controls {
+            for step in 0..self.config.steps {
+                controls.solve(&mut gradient, step * per_step, 1);
+                controls.solve_transposed(&mut gradient, step * per_step, 1);
             }
         }
 
-        mean
+        for (i, g) in gradient.iter_mut().enumerate() {
+            *g *= self.config.lambda / sigma[i % per_step];
+        }
+
+        gradient
+    }
+
+    /// Derives the candidates from the samples by clamping them into the bounds.
+    fn clamp_candidates(&mut self) {
+        for (candidate, sample) in self.candidates.iter_mut().zip(&self.samples) {
+            candidate.copy_from_slice(sample);
+            if let Some(bounds) = &self.bounds {
+                bounds.clamp(candidate);
+            }
+        }
+    }
+
+    /// Checks that `plan` has the shape of a plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `plan` does not hold `steps × controls` finite values.
+    fn assert_plan(&self, plan: &[f64]) {
+        assert_eq!(
+            plan.len(),
+            self.nominal.len(),
+            "a plan has steps × controls values"
+        );
+        assert!(
+            plan.iter().all(|u| u.is_finite()),
+            "controls must be finite"
+        );
     }
 
     /// Convolves every control of the plan with the Savitzky-Golay filter over time.
@@ -512,6 +723,80 @@ impl Mppi {
             bounds.clamp(&mut self.nominal);
         }
     }
+}
+
+/// The weights `exp(-cost / λ)`, normalised, and their sum before that relative to the cheapest
+/// one (between `1` and the number of costs); `None` if every cost is `+∞`. Subtracting the
+/// minimum first keeps the exponentials in range.
+fn softmin(costs: &[f64], lambda: f64) -> Option<(Vec<f64>, f64)> {
+    let min = costs.iter().copied().fold(f64::INFINITY, f64::min);
+    if min == f64::INFINITY {
+        return None;
+    }
+
+    // The minimum itself is special-cased so that a cost of -∞ does not produce a NaN.
+    let mut weights: Vec<f64> = costs
+        .iter()
+        .map(|&cost| {
+            if cost <= min {
+                1.0
+            } else {
+                libm::exp(-(cost - min) / lambda)
+            }
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    for weight in &mut weights {
+        *weight /= sum;
+    }
+
+    Some((weights, sum))
+}
+
+/// The weighted average of `samples`, of which there is at least one.
+fn weighted_mean(weights: &[f64], samples: &[Vec<f64>]) -> Vec<f64> {
+    let mut mean = alloc::vec![0.0; samples[0].len()];
+    for (weight, sample) in weights.iter().zip(samples) {
+        for (m, v) in mean.iter_mut().zip(sample) {
+            *m += weight * v;
+        }
+    }
+
+    mean
+}
+
+/// A count or an index as a real.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "steps, stages, samples and frequency bands are far below 2^52"
+)]
+fn real(count: usize) -> f64 {
+    count as f64
+}
+
+/// The scalar product of two vectors of equal length.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Adds `b` to `a`.
+fn add(a: &mut [f64], b: &[f64]) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
+    }
+}
+
+/// Checks the shape of a covariance or correlation matrix.
+///
+/// # Panics
+///
+/// Panics if `matrix` is not a symmetric row-major `n × n` matrix.
+fn assert_square_symmetric(matrix: &[f64], n: usize) {
+    assert_eq!(matrix.len(), n * n, "matrix of the wrong size");
+    let largest = matrix.iter().fold(0.0, |max: f64, x| max.max(x.abs()));
+    let symmetric = (0..n)
+        .all(|i| (0..i).all(|j| (matrix[i * n + j] - matrix[j * n + i]).abs() <= 1e-9 * largest));
+    assert!(symmetric, "the matrix must be symmetric");
 }
 
 /// The `2m + 1` weights of the quadratic Savitzky-Golay smoothing filter of half-width `m >= 1`:
