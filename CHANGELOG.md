@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3](https://github.com/sunsided/evolutionary-planning/compare/v0.1.2...v0.1.3) - 2026-12-12
+
+### Added
+
+- Add CR-FM-NES for problems with many variables
+- Add risk-averse objectives and barrier repair for planning
+- Add deterministic samples and adaptation within a period to MPPI
+- Add annealed updates and smooth noise to MPPI
+
+### Changed
+
+- Stop CR-FM-NES when the step size diverges
+- Keep the cost of points inside the bounds under an infinite penalty
+- Decompose the covariance of CMA-ES several times faster ([#31](https://github.com/sunsided/evolutionary-planning/pull/31))
+- Decompose the covariance of CMA-ES several times faster
+- Build the library for a bare-metal target in CI ([#28](https://github.com/sunsided/evolutionary-planning/pull/28))
+- Rotate the cross-check ellipsoid around its start
+- Compare CMA-ES with independent implementations
+- Build the library for a bare-metal target in CI
+- Clarify which rollouts count for MPPI's best plan
+- Accept extreme noise parameters without panicking
+- Keep the adapted MPPI temperature usable
+- Compare the MPPI variants and document when each helps
+- Let guide particles pick one mode before MPPI averages
+- Let MPPI use quadratic models of the rollout cost
+- Let MPPI sample from any Gaussian around any base plan
+
 ## [0.1.2](https://github.com/sunsided/evolutionary-planning/compare/v0.1.1...v0.1.2) - 2026-12-12
 
 ### Added
