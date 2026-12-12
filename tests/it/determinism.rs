@@ -7,6 +7,7 @@ use evolutionary_planning::graph_path::{self, Grid};
 use evolutionary_planning::map_elites::{Config as QdConfig, Grid as QdGrid, MapElites};
 use evolutionary_planning::memetic::{Memetic, Rosenbrock};
 use evolutionary_planning::moead::{Config as MoeadConfig, Moead};
+use evolutionary_planning::mppi::{Config as MppiConfig, Mppi};
 use evolutionary_planning::nsga3::{Config as Nsga3Config, Nsga3};
 use evolutionary_planning::operators::real::{Bounds, Clamp, Gaussian, Polynomial, Sbx};
 use evolutionary_planning::operators::selection::LinearRanking;
@@ -272,6 +273,25 @@ fn trajectory() {
         let mut rng = SplitMix64::new(7);
         (0..5)
             .map(|k| planner.replan(&mut |u: &Vec<f64>| sphere(u) + f64::from(k), None, &mut rng))
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(run(), run());
+}
+
+/// MPPI over several control periods.
+#[test]
+fn mppi() {
+    let run = || {
+        let mut controller = Mppi::new(MppiConfig {
+            steps: 8,
+            samples: 100,
+            smoothing: 2,
+            ..MppiConfig::default()
+        });
+        let mut rng = SplitMix64::new(7);
+        (0..5)
+            .map(|k| controller.replan(&mut |u: &Vec<f64>| sphere(u) + f64::from(k), &mut rng))
             .collect::<Vec<_>>()
     };
 

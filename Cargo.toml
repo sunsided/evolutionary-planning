@@ -1,6 +1,6 @@
 [package]
 name = "evolutionary-planning"
-description = "Evolutionary planning for no_std: genetic algorithms, evolution strategies, CMA-ES and multi-objective evolutionary search over plans, paths and trajectories"
+description = "Evolutionary planning for no_std: genetic algorithms, evolution strategies, CMA-ES, MPPI control and multi-objective evolutionary search over plans, paths and trajectories"
 version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/sunsided/evolutionary-planning"
 homepage = "https://sunsided.github.io/planning-and-search/crates/evolutionary-planning/"
 readme = "README.md"
-keywords = ["genetic-algorithm", "evolutionary", "cma-es", "nsga2", "planning"]
+keywords = ["genetic-algorithm", "mppi", "cma-es", "nsga2", "planning"]
 categories = ["algorithms", "artificial-intelligence", "science::robotics", "no-std"]
 # Repository tooling stays out of the published crate.
 exclude = [

@@ -290,7 +290,7 @@ fn carried_distribution(cma: &CmaEs) -> (f64, Vec<f64>) {
 }
 
 /// Drops the first step and repeats the last one: the receding-horizon shift of a plan.
-fn shift_controls(controls: &[f64], per_step: usize) -> Vec<f64> {
+pub(crate) fn shift_controls(controls: &[f64], per_step: usize) -> Vec<f64> {
     let mut shifted = controls[per_step..].to_vec();
     shifted.extend_from_slice(&controls[controls.len() - per_step..]);
 

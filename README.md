@@ -8,7 +8,7 @@
 [![License](https://img.shields.io/crates/l/evolutionary-planning)](https://github.com/sunsided/evolutionary-planning#license)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
 
-Evolutionary planning: genetic algorithms, evolution strategies and multi-objective evolutionary search over plans, paths and trajectories. The crate covers the classic toolbox (GA, ES, CMA-ES, differential evolution, NSGA-II, NSGA-III, MOEA/D, MAP-Elites) and connects it to planning: rolling-horizon evolution over a forward model, STL robustness as objective and shield, trajectory re-planning, GA path planning on graphs and grids, and a GA over SAS+ plans with plan repair.
+Evolutionary planning: genetic algorithms, evolution strategies and multi-objective evolutionary search over plans, paths and trajectories. The crate covers the classic toolbox (GA, ES, CMA-ES, differential evolution, NSGA-II, NSGA-III, MOEA/D, MAP-Elites) and connects it to planning: rolling-horizon evolution over a forward model, STL robustness as objective and shield, trajectory re-planning, model predictive path integral control (MPPI), GA path planning on graphs and grids, and a GA over SAS+ plans with plan repair.
 
 `no_std` + `alloc`, `forbid(unsafe_code)`. Every objective is minimised, all randomness comes
 from a caller-provided `rand_core::Rng` (the crate ships `SplitMix64`), and every run takes a
@@ -21,6 +21,7 @@ Part of the [planning and search crates](https://sunsided.github.io/planning-and
 ## Who this is for
 
 - Robotics and control engineers who optimise trajectories or motion parameters online, where the objective is a black box or a simulation and gradients are not available.
+- Anyone looking for sampling-based model predictive control: MPPI steers a vehicle, drone or arm in closed loop from nothing but a simulation of its dynamics and a cost, and its rollouts can be evaluated in parallel.
 - Game AI and simulation developers who plan with rolling-horizon evolution over their own forward model, or who need a robustness score for temporal-logic (STL) requirements.
 - People with several competing objectives (time, energy, risk) who want a Pareto front from NSGA-II, NSGA-III or MOEA/D instead of a hand-tuned weighted sum.
 - Researchers who want reproducible, budget-exact runs of the reference algorithms on embedded or `no_std` targets.
@@ -60,13 +61,14 @@ Implemented:
 - **Planning bridges**: rolling-horizon evolutionary planning (RHEA, RMHC) over a caller's
   forward model with shift buffering; finite-trace STL robustness as objective, constraint
   and shield, plus threshold fitting from demonstrations; online trajectory optimisation with
-  warm-started CMA-ES; GA path planning on graphs and grids; GA over SAS+ plans with plan
+  warm-started CMA-ES; model predictive path integral control (MPPI, the information-theoretic
+  MPC of Williams et al.) with bounds, smoothing and ask/tell; GA path planning on graphs and grids; GA over SAS+ plans with plan
   repair, validated against `sas_plus::Task::validate_plan` (feature `sas-plus`); a
   multi-robot intersection benchmark (`cargo run --release --example intersection`); an
   evolutionary programmer that evolves path-planning GAs; tree-based genetic programming over
   a caller's operator language (for example reactive navigation policies).
 
-Not implemented: parallel evaluation (use the ask/tell CMA-ES interface), the neural and LLM
+Not implemented: parallel evaluation (use the ask/tell interface of CMA-ES or MPPI), the neural and LLM
 components of the source papers.
 
 ## Example

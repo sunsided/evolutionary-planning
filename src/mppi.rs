@@ -1,0 +1,537 @@
+//! Model predictive path integral control (MPPI): the information-theoretic model predictive
+//! controller of Williams et al. (2018), a sampling-based controller for continuous controls
+//! that needs no gradients of the dynamics or the cost.
+//!
+//! A plan is a control sequence of `steps × controls` reals. Every control period, [`Mppi`]
+//! samples sequences with Gaussian noise around the current plan, lets the caller's objective
+//! roll each one out, and replaces the plan by the average of all samples, weighted by
+//! `exp(-cost / λ)`. The first control is executed, the rest is shifted by one step and warm-
+//! starts the next period.
+//!
+//! In evolutionary terms this is one generation of an evolution strategy with a fixed
+//! mutation covariance and weighted recombination of the *whole* population. Compared with
+//! [`trajectory::OnlineOptimizer`](crate::trajectory::OnlineOptimizer), which adapts a full
+//! covariance with CMA-ES and returns the best sample, MPPI spends one batch of independent
+//! rollouts per period, costs `O(samples × steps × controls)` outside the objective, and
+//! averages the noise out of the executed control.
+//!
+//! ```mermaid
+//! graph LR
+//!     plan[plan] --> ask[ask: plan + noise]
+//!     ask --> rollouts[caller: rollout costs]
+//!     rollouts --> tell[tell: weighted average, smoothing]
+//!     tell --> first[execute first control]
+//!     first --> advance[advance: shift by one step]
+//!     advance --> plan
+//! ```
+//!
+//! [`Mppi::replan`] runs the whole loop for a serial objective. To evaluate the rollouts in
+//! parallel, call [`Mppi::ask`], cost the candidates on threads or a GPU, and hand the costs
+//! to [`Mppi::tell`].
+//!
+//! ```
+//! use evolutionary_planning::SplitMix64;
+//! use evolutionary_planning::mppi::{Config, Mppi};
+//!
+//! // A 1D point mass with acceleration controls; drive it from x = 1 to rest at 0.
+//! let rollout = |state: (f64, f64), controls: &[f64]| {
+//!     let (mut x, mut v, mut cost) = (state.0, state.1, 0.0);
+//!     for &a in controls {
+//!         v += 0.1 * a;
+//!         x += 0.1 * v;
+//!         cost += x * x + 0.1 * v * v;
+//!     }
+//!     cost + 10.0 * (x * x + v * v) // terminal cost
+//! };
+//! let mut mppi = Mppi::new(Config {
+//!     steps: 20,
+//!     sigma: vec![1.0],
+//!     lambda: 0.05,
+//!     ..Config::default()
+//! });
+//! let mut rng = SplitMix64::new(1);
+//! let mut state = (1.0, 0.0);
+//! for _ in 0..60 {
+//!     let plan = mppi.replan(&mut |u: &Vec<f64>| rollout(state, u), &mut rng);
+//!     state.1 += 0.1 * plan.first()[0];
+//!     state.0 += 0.1 * state.1;
+//! }
+//! assert!(state.0.abs() < 0.1);
+//! ```
+
+use alloc::vec::Vec;
+
+use rand_core::Rng;
+
+use crate::operators::real::Bounds;
+use crate::trajectory::shift_controls;
+use crate::{Objective, sanitize, standard_normal};
+
+/// Parameters of an [`Mppi`] controller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// The number of control steps in a plan, at least `1`.
+    pub steps: usize,
+    /// The standard deviation of the sampling noise of each control, finite and positive. Its
+    /// length is the number of controls per step.
+    pub sigma: Vec<f64>,
+    /// Rollouts per update, at least `1`: exactly the number of objective evaluations of one
+    /// [`Mppi::replan`].
+    pub samples: usize,
+    /// The temperature `λ > 0`, in units of the cost. Small values follow the cheapest
+    /// samples, large values average over many; tune it with [`Plan::effective_samples`].
+    ///
+    /// It also prices control effort: the method implicitly adds `λ/2 · uᵀΣ⁻¹u` per step to
+    /// the caller's cost, measured from the base controls (see [`Config::persistence`]).
+    pub lambda: f64,
+    /// Where the implicit control cost is centred, as a fraction `α ∈ [0, 1]` of the current
+    /// plan: `0` penalises effort (deviation from zero controls), `1` penalises only changes to
+    /// the plan, values in between balance the two.
+    pub persistence: f64,
+    /// The fraction in `[0, 1]` of samples drawn around zero controls instead of the plan, which
+    /// lets the controller recover when a disturbance makes the plan useless. The paper keeps
+    /// it below one percent.
+    pub exploration: f64,
+    /// The half-width `m` of the quadratic Savitzky-Golay filter, over `2m + 1` steps, that
+    /// smooths the plan over time against chattering. `0` disables it; `1` has no effect,
+    /// since a parabola passes through any three points.
+    pub smoothing: usize,
+    /// Per-control bounds `(low, high)`, applied to every step; `None` is unbounded. The
+    /// objective only sees controls inside them, and so does the caller.
+    pub bounds: Option<Vec<(f64, f64)>>,
+}
+
+impl Default for Config {
+    /// 20 steps of one control, `σ = 0.5`, 256 samples, `λ = 1`, no persistence, 1 %
+    /// exploration, no smoothing, no bounds.
+    fn default() -> Self {
+        Self {
+            steps: 20,
+            sigma: alloc::vec![0.5],
+            samples: 256,
+            lambda: 1.0,
+            persistence: 0.0,
+            exploration: 0.01,
+            smoothing: 0,
+            bounds: None,
+        }
+    }
+}
+
+impl Config {
+    /// Checks every documented range.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter is out of range.
+    fn validate(&self) {
+        assert!(
+            self.steps > 0 && !self.sigma.is_empty(),
+            "a plan needs at least one step and one control"
+        );
+        assert!(self.samples > 0, "an update needs at least one sample");
+        assert!(
+            self.sigma.iter().all(|s| s.is_finite() && *s > 0.0),
+            "noise deviations must be finite and positive"
+        );
+        assert!(
+            self.lambda.is_finite() && self.lambda > 0.0,
+            "the temperature must be finite and positive"
+        );
+        assert!(
+            (0.0..=1.0).contains(&self.persistence) && (0.0..=1.0).contains(&self.exploration),
+            "persistence and exploration are fractions"
+        );
+    }
+
+    /// The bounds of a whole plan, if any.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is not one valid pair per control.
+    fn plan_bounds(&self) -> Option<Bounds> {
+        let per_control = self.bounds.as_ref()?;
+        assert_eq!(
+            per_control.len(),
+            self.sigma.len(),
+            "one bound pair per control"
+        );
+        let (lower, upper) = (0..self.steps)
+            .flat_map(|_| per_control.iter().copied())
+            .unzip();
+
+        Some(Bounds::new(lower, upper))
+    }
+
+    /// The number of samples drawn around the plan; the remaining ones explore around zero.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "sample counts are far below 2^52 and the fraction lies in [0, 1]"
+    )]
+    fn plan_samples(&self) -> usize {
+        self.samples - libm::round(self.exploration * self.samples as f64) as usize
+    }
+}
+
+/// The result of one update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Plan {
+    /// The new control sequence, `steps × controls` values, step-major, inside the bounds. It is
+    /// an average of samples and has not been evaluated itself.
+    pub controls: Vec<f64>,
+    /// The cost of the cheapest sampled rollout as returned by the objective; `+∞` if every
+    /// rollout failed, in which case `controls` is the unchanged previous plan. This is not the
+    /// cost of `controls`.
+    pub min_cost: f64,
+    /// The effective sample size `1 / Σ w²`, between `1` (one rollout took all the weight: `λ`
+    /// is too small for the spread of the costs) and [`Config::samples`] (all weights equal:
+    /// `λ` is too large); `0` if every rollout failed.
+    pub effective_samples: f64,
+    /// The number of controls per step.
+    per_step: usize,
+}
+
+impl Plan {
+    /// The controls of the first step: what to execute now.
+    #[must_use]
+    pub fn first(&self) -> &[f64] {
+        &self.controls[..self.per_step]
+    }
+}
+
+/// A model predictive path integral controller.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mppi {
+    /// The parameters, validated.
+    config: Config,
+    /// The bounds of a whole plan, if any.
+    bounds: Option<Bounds>,
+    /// The current plan and centre of the sampling distribution, always inside the bounds.
+    nominal: Vec<f64>,
+    /// The sampled sequences before clamping: the importance weights and the average are defined
+    /// on these.
+    samples: Vec<Vec<f64>>,
+    /// The sampled sequences inside the bounds: what the caller evaluates.
+    candidates: Vec<Vec<f64>>,
+    /// The last executed controls, oldest first, at most [`Config::smoothing`] steps: the past
+    /// that the smoothing filter sees before the first step.
+    executed: Vec<f64>,
+    /// Whether `ask` was called since the last `tell`.
+    asked: bool,
+    /// Whether `nominal` was planned for a period that has passed by the next `replan`.
+    stale: bool,
+}
+
+impl Mppi {
+    /// A controller whose initial plan is zero controls (the nearest ones inside the bounds).
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter is outside its documented range, or the bounds are not one finite,
+    /// ordered pair per control.
+    #[must_use]
+    pub fn new(config: Config) -> Self {
+        config.validate();
+        let bounds = config.plan_bounds();
+        let n = config.steps * config.sigma.len();
+        let empty = alloc::vec![alloc::vec![0.0; n]; config.samples];
+        let mut mppi = Self {
+            config,
+            bounds,
+            nominal: alloc::vec![0.0; n],
+            samples: empty.clone(),
+            candidates: empty,
+            executed: Vec::new(),
+            asked: false,
+            stale: false,
+        };
+        mppi.reset();
+
+        mppi
+    }
+
+    /// The parameters.
+    #[must_use]
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The current plan, `steps × controls` values, step-major.
+    #[must_use]
+    pub fn nominal(&self) -> &[f64] {
+        &self.nominal
+    }
+
+    /// Replaces the current plan, for example by the controls of a global motion planner. The
+    /// values are clamped into the bounds; the next [`Mppi::replan`] starts from them without
+    /// shifting. Candidates already asked for are discarded.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `controls` does not hold `steps × controls` finite values.
+    pub fn set_nominal(&mut self, controls: Vec<f64>) {
+        assert_eq!(
+            controls.len(),
+            self.nominal.len(),
+            "a plan has steps × controls values"
+        );
+        assert!(
+            controls.iter().all(|u| u.is_finite()),
+            "controls must be finite"
+        );
+        self.nominal = controls;
+        self.clamp_nominal();
+        self.asked = false;
+        self.stale = false;
+    }
+
+    /// Starts a new task: back to zero controls, with no memory of executed ones.
+    pub fn reset(&mut self) {
+        self.set_nominal(alloc::vec![0.0; self.nominal.len()]);
+        self.executed.clear();
+    }
+
+    /// Moves the plan on by one control period, after its first control was executed: every
+    /// step moves forward and the last one is repeated. Candidates already asked for are
+    /// discarded.
+    ///
+    /// [`Mppi::replan`] does this by itself; call it between periods when using
+    /// [`Mppi::ask`] and [`Mppi::tell`].
+    pub fn advance(&mut self) {
+        let per_step = self.config.sigma.len();
+        self.executed.extend_from_slice(&self.nominal[..per_step]);
+        let excess = self
+            .executed
+            .len()
+            .saturating_sub(self.config.smoothing * per_step);
+        self.executed.drain(..excess);
+
+        self.nominal = shift_controls(&self.nominal, per_step);
+        self.asked = false;
+        self.stale = false;
+    }
+
+    /// Samples [`Config::samples`] control sequences to roll out from the current state. They
+    /// are independent, so their costs can be computed in any order or in parallel.
+    pub fn ask<R: Rng + ?Sized>(&mut self, rng: &mut R) -> &[Vec<f64>] {
+        let around_plan = self.config.plan_samples();
+        let per_step = self.config.sigma.len();
+        for (k, (sample, candidate)) in self
+            .samples
+            .iter_mut()
+            .zip(&mut self.candidates)
+            .enumerate()
+        {
+            for (i, v) in sample.iter_mut().enumerate() {
+                let mean = if k < around_plan {
+                    self.nominal[i]
+                } else {
+                    0.0
+                };
+                *v = mean + self.config.sigma[i % per_step] * standard_normal(rng);
+            }
+
+            candidate.copy_from_slice(sample);
+            if let Some(bounds) = &self.bounds {
+                bounds.clamp(candidate);
+            }
+        }
+        self.asked = true;
+
+        &self.candidates
+    }
+
+    /// Updates the plan from the rollout costs of the last [`Mppi::ask`], in the same order. NaN
+    /// counts as `+∞`, and a rollout of cost `+∞` gets no weight. If every rollout failed, the
+    /// plan stays as it was.
+    ///
+    /// `ask` and `tell` can be repeated within one control period to refine the plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `ask` was not called since the last change of the plan, or there is not one
+    /// cost per candidate.
+    pub fn tell(&mut self, costs: &[f64]) -> Plan {
+        assert!(self.asked, "tell without ask");
+        assert_eq!(costs.len(), self.samples.len(), "one cost per candidate");
+        self.asked = false;
+
+        let costs: Vec<f64> = costs.iter().map(|&c| sanitize(c)).collect();
+        let effective_samples = self.weights(&costs).map_or(0.0, |weights| {
+            self.nominal = self.average(&weights);
+            self.smooth();
+            self.clamp_nominal();
+
+            1.0 / weights.iter().map(|w| w * w).sum::<f64>()
+        });
+
+        Plan {
+            controls: self.nominal.clone(),
+            min_cost: costs.iter().copied().fold(f64::INFINITY, f64::min),
+            effective_samples,
+            per_step: self.config.sigma.len(),
+        }
+    }
+
+    /// Plans one control period: shifts the previous plan by one step, if there is one, and
+    /// updates it with exactly [`Config::samples`] evaluations of `objective`, which rolls a
+    /// control sequence out from the current state.
+    pub fn replan<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        if self.stale {
+            self.advance();
+        }
+
+        let costs: Vec<f64> = self
+            .ask(rng)
+            .iter()
+            .map(|candidate| objective.evaluate(candidate))
+            .collect();
+        let plan = self.tell(&costs);
+        self.stale = true;
+
+        plan
+    }
+
+    /// The normalised importance weights of the samples, or `None` if every cost is `+∞`.
+    /// Subtracting the minimum first keeps the exponentials in range.
+    fn weights(&self, costs: &[f64]) -> Option<Vec<f64>> {
+        let around_plan = self.config.plan_samples();
+        let totals: Vec<f64> = costs
+            .iter()
+            .zip(&self.samples)
+            .enumerate()
+            .map(|(k, (cost, sample))| cost + self.importance_cost(sample, k < around_plan))
+            .collect();
+        let min = totals.iter().copied().fold(f64::INFINITY, f64::min);
+        if min == f64::INFINITY {
+            return None;
+        }
+
+        // The minimum itself is special-cased so that a cost of -∞ does not produce a NaN.
+        let mut weights: Vec<f64> = totals
+            .iter()
+            .map(|&total| {
+                if total <= min {
+                    1.0
+                } else {
+                    libm::exp(-(total - min) / self.config.lambda)
+                }
+            })
+            .collect();
+        let sum: f64 = weights.iter().sum();
+        for weight in &mut weights {
+            *weight /= sum;
+        }
+
+        Some(weights)
+    }
+
+    /// The correction, as a cost, for sampling around `û` (the plan or zero) instead of the base
+    /// controls `ũ = α · plan`: `λ ((û - ũ)ᵀ Σ⁻¹ v - ½ ûᵀ Σ⁻¹ û)`, the negative log density
+    /// ratio of the two Gaussians times `λ`, up to a constant shared by all samples.
+    fn importance_cost(&self, sample: &[f64], around_plan: bool) -> f64 {
+        let per_step = self.config.sigma.len();
+        let sum: f64 = sample
+            .iter()
+            .zip(&self.nominal)
+            .enumerate()
+            .map(|(i, (v, plan))| {
+                let sigma = self.config.sigma[i % per_step];
+                let mean = if around_plan { *plan } else { 0.0 };
+                let base = self.config.persistence * plan;
+
+                ((mean - base) * v - 0.5 * mean * mean) / (sigma * sigma)
+            })
+            .sum();
+
+        self.config.lambda * sum
+    }
+
+    /// The weighted average of the samples.
+    fn average(&self, weights: &[f64]) -> Vec<f64> {
+        let mut mean = alloc::vec![0.0; self.nominal.len()];
+        for (weight, sample) in weights.iter().zip(&self.samples) {
+            for (m, v) in mean.iter_mut().zip(sample) {
+                *m += weight * v;
+            }
+        }
+
+        mean
+    }
+
+    /// Convolves every control of the plan with the Savitzky-Golay filter over time.
+    fn smooth(&mut self) {
+        if self.config.smoothing == 0 {
+            return;
+        }
+
+        let half = self.config.smoothing;
+        let weights = savitzky_golay(half);
+        let per_step = self.config.sigma.len();
+        let smoothed = (0..self.nominal.len())
+            .map(|i| {
+                let (step, control) = (i / per_step, i % per_step);
+                weights
+                    .iter()
+                    .enumerate()
+                    .map(|(j, w)| w * self.padded(step + j, half, control))
+                    .sum()
+            })
+            .collect();
+        self.nominal = smoothed;
+    }
+
+    /// The value of `control` at step `index - half`: an executed control before the plan, the
+    /// last planned one after it. Where fewer than `half` steps were executed, the oldest known
+    /// value is repeated.
+    fn padded(&self, index: usize, half: usize, control: usize) -> f64 {
+        let per_step = self.config.sigma.len();
+        if index >= half {
+            let step = (index - half).min(self.config.steps - 1);
+            return self.nominal[step * per_step + control];
+        }
+
+        let known = self.executed.len() / per_step;
+        if known == 0 {
+            return self.nominal[control];
+        }
+
+        let step = known.saturating_sub(half - index);
+        self.executed[step * per_step + control]
+    }
+
+    /// Moves the plan into the bounds.
+    fn clamp_nominal(&mut self) {
+        if let Some(bounds) = &self.bounds {
+            bounds.clamp(&mut self.nominal);
+        }
+    }
+}
+
+/// The `2m + 1` weights of the quadratic Savitzky-Golay smoothing filter of half-width `m >= 1`:
+/// `3 (3m² + 3m - 1 - 5j²) / ((4m² - 1)(2m + 3))` at offset `j`, the value at the centre of the
+/// least-squares parabola through the window.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "filter widths are far below 2^52"
+)]
+fn savitzky_golay(half: usize) -> Vec<f64> {
+    let m = half as f64;
+    let scale = 3.0 / ((4.0 * m * m - 1.0) * (2.0 * m + 3.0));
+
+    (0..=2 * half)
+        .map(|i| {
+            let j = i as f64 - m;
+            scale * (3.0 * m * m + 3.0 * m - 1.0 - 5.0 * j * j)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

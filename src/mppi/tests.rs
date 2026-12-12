@@ -1,0 +1,285 @@
+//! Tests of the MPPI controller: the closed-form optimum of a quadratic cost, the edge cases of
+//! the weights, bounds, smoothing and closed-loop control.
+
+use super::*;
+use crate::SplitMix64;
+
+/// Asserts that `a` and `b` agree to `tolerance`, value by value.
+fn assert_close(a: &[f64], b: &[f64], tolerance: f64) {
+    assert_eq!(a.len(), b.len());
+    assert!(
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tolerance),
+        "{a:?} vs {b:?}"
+    );
+}
+
+/// The quadratic cost `½ ‖v - target‖²`.
+fn quadratic(target: f64) -> impl FnMut(&Vec<f64>) -> f64 {
+    move |v| v.iter().map(|x| 0.5 * (x - target) * (x - target)).sum()
+}
+
+/// One update of a plan of two steps and two controls with deviations 0.5 and 0.8, from
+/// `nominal` everywhere, under [`quadratic`] with target 1 and `λ = 0.5`.
+fn quadratic_update(nominal: f64, persistence: f64, exploration: f64) -> Vec<f64> {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        sigma: alloc::vec![0.5, 0.8],
+        samples: 200_000,
+        lambda: 0.5,
+        persistence,
+        exploration,
+        ..Config::default()
+    });
+    mppi.set_nominal(alloc::vec![nominal; 4]);
+
+    mppi.replan(&mut quadratic(1.0), &mut SplitMix64::new(11))
+        .controls
+}
+
+/// For the base distribution `N(b, σ²)` and the cost `½ (v - a)²` the optimal distribution is
+/// Gaussian with mean `(λ b + σ² a) / (λ + σ²)`. The update must land there from any plan, with
+/// or without exploring samples: the importance weights are unbiased.
+#[test]
+fn quadratic_cost_has_the_closed_form_optimum() {
+    let optimum = |base: f64, sigma: f64| (0.5 * base + sigma * sigma) / (0.5 + sigma * sigma);
+    // Plans far from the optimum leave too few effective samples for a tight tolerance.
+    for nominal in [-0.2, 0.0, 0.3] {
+        for persistence in [0.0, 0.5, 1.0] {
+            for exploration in [0.0, 0.3, 1.0] {
+                let base = persistence * nominal;
+                let expected = [optimum(base, 0.5), optimum(base, 0.8)].repeat(2);
+                let controls = quadratic_update(nominal, persistence, exploration);
+
+                assert_close(&controls, &expected, 0.02);
+            }
+        }
+    }
+}
+
+/// With a tiny temperature the plan is the cheapest sample; with a huge one all weights are
+/// equal.
+#[test]
+fn temperature_limits() {
+    let update = |lambda| {
+        let mut mppi = Mppi::new(Config {
+            lambda,
+            samples: 64,
+            exploration: 0.0,
+            ..Config::default()
+        });
+        let candidates = mppi.ask(&mut SplitMix64::new(2)).to_vec();
+        let costs: Vec<f64> = candidates.iter().map(quadratic(1.0)).collect();
+        let best = candidates[crate::ranking(&costs)[0]].clone();
+
+        (mppi.tell(&costs), best)
+    };
+    let (cold, best) = update(1e-9);
+    let (hot, _) = update(1e9);
+
+    assert_close(&cold.controls, &best, 1e-12);
+    assert!((cold.effective_samples - 1.0).abs() < 1e-9);
+    assert!((hot.effective_samples - 64.0).abs() < 1e-6);
+}
+
+/// Failed rollouts (NaN or `+∞`) get no weight; if all fail, the plan stays.
+#[test]
+fn failed_rollouts() {
+    let mut mppi = Mppi::new(Config {
+        steps: 3,
+        samples: 4,
+        ..Config::default()
+    });
+    mppi.set_nominal(alloc::vec![0.1, 0.2, 0.3]);
+    let mut rng = SplitMix64::new(3);
+
+    mppi.ask(&mut rng);
+    let failed = mppi.tell(&[f64::NAN, f64::INFINITY, f64::NAN, f64::INFINITY]);
+    assert_eq!(failed.controls, [0.1, 0.2, 0.3]);
+    assert_eq!(failed.min_cost, f64::INFINITY);
+    assert_eq!(failed.effective_samples, 0.0);
+
+    let survivor = mppi.ask(&mut rng)[2].clone();
+    let plan = mppi.tell(&[f64::NAN, f64::INFINITY, 5.0, f64::NAN]);
+    assert_close(&plan.controls, &survivor, 1e-12);
+    assert_eq!(plan.min_cost, 5.0);
+
+    let survivor = mppi.ask(&mut rng)[1].clone();
+    let plan = mppi.tell(&[0.0, f64::NEG_INFINITY, 5.0, 1.0]);
+    assert_close(&plan.controls, &survivor, 1e-12);
+}
+
+/// The objective and the caller only ever see controls inside the bounds, and an optimum
+/// outside them is approached up to the bound itself.
+#[test]
+fn bounded_controls() {
+    let mut mppi = Mppi::new(Config {
+        steps: 4,
+        sigma: alloc::vec![0.5, 0.5],
+        lambda: 0.01,
+        smoothing: 2,
+        bounds: Some(alloc::vec![(-0.2, 0.2), (0.1, 0.3)]),
+        ..Config::default()
+    });
+    let inside = |controls: &[f64]| {
+        controls
+            .chunks(2)
+            .all(|u| (-0.2..=0.2).contains(&u[0]) && (0.1..=0.3).contains(&u[1]))
+    };
+    assert_eq!(mppi.nominal()[..2], [0.0, 0.1]);
+
+    let mut rng = SplitMix64::new(4);
+    for _ in 0..20 {
+        let plan = mppi.replan(
+            &mut |u: &Vec<f64>| {
+                assert!(inside(u), "{u:?}");
+                quadratic(5.0)(u)
+            },
+            &mut rng,
+        );
+        assert!(inside(&plan.controls), "{:?}", plan.controls);
+    }
+
+    assert_close(mppi.nominal(), &[0.2, 0.3].repeat(4), 1e-9);
+}
+
+/// `replan` spends exactly the configured number of evaluations.
+#[test]
+fn exact_evaluations() {
+    let mut mppi = Mppi::new(Config {
+        samples: 37,
+        ..Config::default()
+    });
+    let mut evaluations = 0;
+    mppi.replan(
+        &mut |_: &Vec<f64>| {
+            evaluations += 1;
+            0.0
+        },
+        &mut SplitMix64::new(5),
+    );
+
+    assert_eq!(evaluations, 37);
+}
+
+/// `replan` equals the explicit ask, tell and advance loop.
+#[test]
+fn replan_is_ask_tell_advance() {
+    let config = Config {
+        smoothing: 2,
+        ..Config::default()
+    };
+    let (mut a, mut b) = (Mppi::new(config.clone()), Mppi::new(config));
+    let (mut rng_a, mut rng_b) = (SplitMix64::new(6), SplitMix64::new(6));
+    for _ in 0..5 {
+        let replanned = a.replan(&mut quadratic(1.0), &mut rng_a);
+        let costs: Vec<f64> = b.ask(&mut rng_b).iter().map(quadratic(1.0)).collect();
+        let told = b.tell(&costs);
+        b.advance();
+
+        assert_eq!(replanned, told);
+    }
+}
+
+/// Advancing shifts the plan by one step and repeats the last one.
+#[test]
+fn advance_shifts() {
+    let mut mppi = Mppi::new(Config {
+        steps: 3,
+        ..Config::default()
+    });
+    mppi.set_nominal(alloc::vec![1.0, 2.0, 3.0]);
+    mppi.advance();
+
+    assert_eq!(mppi.nominal(), [2.0, 3.0, 3.0]);
+}
+
+/// Costs of candidates that belong to an older plan are refused.
+#[test]
+#[should_panic(expected = "tell without ask")]
+fn advance_discards_candidates() {
+    let mut mppi = Mppi::new(Config::default());
+    mppi.ask(&mut SplitMix64::new(1));
+    mppi.advance();
+    mppi.tell(&[0.0; 256]);
+}
+
+/// The published five-point quadratic filter, and no effect on three points.
+#[test]
+fn savitzky_golay_weights() {
+    assert_close(&savitzky_golay(1), &[0.0, 1.0, 0.0], 1e-15);
+    let five = [-3.0, 12.0, 17.0, 12.0, -3.0].map(|w| w / 35.0);
+    assert_close(&savitzky_golay(2), &five, 1e-15);
+    assert!((savitzky_golay(7).iter().sum::<f64>() - 1.0).abs() < 1e-12);
+}
+
+/// The filter keeps a parabola wherever its window lies on known values, including the
+/// executed controls before the plan, for each control separately.
+#[test]
+fn smoothing_keeps_parabolas() {
+    let parabola = |t: f64| [1.0 + 0.5 * t - 0.2 * t * t, 3.0 * t];
+    let mut mppi = Mppi::new(Config {
+        steps: 8,
+        sigma: alloc::vec![0.5, 0.5],
+        smoothing: 2,
+        ..Config::default()
+    });
+    mppi.executed = [-2.0, -1.0].into_iter().flat_map(parabola).collect();
+    mppi.nominal = (0..8).flat_map(|t| parabola(f64::from(t))).collect();
+    let before = mppi.nominal.clone();
+    mppi.smooth();
+
+    assert_close(&mppi.nominal[..12], &before[..12], 1e-12);
+    assert!((mppi.nominal[15] - before[15]).abs() > 0.1, "repeated end");
+}
+
+/// The closed-loop trajectory of a point mass driven to a target that jumps halfway; returns
+/// the executed controls and the final state.
+fn closed_loop(config: Config) -> (Vec<f64>, (f64, f64)) {
+    let mut mppi = Mppi::new(config);
+    let mut rng = SplitMix64::new(7);
+    let mut state = (0.0, 0.0);
+    let mut executed = Vec::new();
+    for period in 0..200 {
+        let target = if period < 100 { 1.0 } else { -1.0 };
+        let mut rollout = |u: &Vec<f64>| {
+            let (mut x, mut v, mut cost) = (state.0, state.1, 0.0);
+            for a in u {
+                v += 0.1 * a;
+                x += 0.1 * v;
+                cost += (x - target) * (x - target) + 0.1 * v * v;
+            }
+
+            cost + 10.0 * ((x - target) * (x - target) + v * v)
+        };
+        let a = mppi.replan(&mut rollout, &mut rng).first()[0];
+        state.1 += 0.1 * a;
+        state.0 += 0.1 * state.1;
+        executed.push(a);
+    }
+
+    (executed, state)
+}
+
+/// The controller reaches a moved target, and smoothing reduces the chattering of the executed
+/// controls.
+#[test]
+fn closed_loop_follows_a_moving_target() {
+    let config = Config {
+        sigma: alloc::vec![1.0],
+        lambda: 0.05,
+        ..Config::default()
+    };
+    let chatter =
+        |controls: &[f64]| -> f64 { controls.windows(2).map(|w| (w[1] - w[0]).abs()).sum() };
+    let (raw, raw_state) = closed_loop(config.clone());
+    let (smooth, smooth_state) = closed_loop(Config {
+        smoothing: 4,
+        ..config
+    });
+
+    for (x, v) in [raw_state, smooth_state] {
+        assert!((x + 1.0).abs() < 0.1 && v.abs() < 0.2, "{x} {v}");
+    }
+    let (raw, smooth) = (chatter(&raw), chatter(&smooth));
+    assert!(smooth < 0.8 * raw, "{smooth} vs {raw}");
+}
