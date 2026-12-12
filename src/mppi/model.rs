@@ -207,7 +207,8 @@ pub struct Curvature {
     /// [`Config::samples`](super::Config::samples).
     pub pairs: usize,
     /// The deviation of those rollouts as a multiple of [`Config::sigma`](super::Config::sigma),
-    /// positive.
+    /// positive. Deviations that a guide or the variance momentum fitted do not change it: the
+    /// fit is in units of the controls, so the model is valid for any sampler.
     pub spread: f64,
     /// The weight in `[0, 1)` of the previous Hessian in the new one, which averages the noise of
     /// the estimates over several updates. It moves forward with the plan.

@@ -223,11 +223,13 @@ pub struct Plan {
     /// The new control sequence, `steps × controls` values, step-major, inside the bounds. It is
     /// an average of samples and has not been evaluated itself.
     pub controls: Vec<f64>,
-    /// The cheapest candidate of the control period, the one that [`Plan::min_cost`] belongs to,
-    /// not counting the rollouts that estimate the gradient of a guide or a model; `controls` if every rollout failed. Executing it instead of
-    /// the average avoids averages of incompatible plans, at the price of its noise.
+    /// The cheapest candidate of the control period, the one that [`Plan::min_cost`] belongs to;
+    /// `controls` if every rollout failed. Candidates are the samples of all stages and the end
+    /// of the best guide particle, but not the rollouts that only estimate a gradient or a model.
+    /// Executing it instead of the average avoids averages of incompatible plans, at the price of
+    /// its noise.
     pub best: Vec<f64>,
-    /// The cost of the cheapest sampled rollout as returned by the objective; `+∞` if every
+    /// The cost of [`Plan::best`] as returned by the objective; `+∞` if every
     /// rollout failed, in which case `controls` is the unchanged previous plan. This is not the
     /// cost of `controls`.
     pub min_cost: f64,
