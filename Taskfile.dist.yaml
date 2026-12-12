@@ -20,6 +20,8 @@ vars:
     sh: cargo metadata --no-deps --format-version 1 | grep -qE '"kind":\[[^]]*"(lib|rlib|proc-macro)"' && echo yes || echo no
   # Branching model checked by lint:branch: github (main + feature/) or gitflow.
   BRANCH_FLOW: github
+  # A target without std, to check that the library builds as no_std.
+  NO_STD_TARGET: thumbv7em-none-eabihf
 
 env:
   # Newer nextest fails when a crate has no tests; warn instead (ignored by older versions).
@@ -36,6 +38,15 @@ tasks:
     cmds:
       - cargo build --workspace --all-targets --all-features {{.CLI_ARGS}}
       - task: fuzz:build
+
+  build:no-std:
+    desc: Build the library for a bare-metal target, where any use of std fails
+    preconditions:
+      - sh: rustup target list --installed | grep -qx '{{.NO_STD_TARGET}}'
+        msg: "target missing - rustup target add {{.NO_STD_TARGET}}"
+    cmds:
+      - cargo build --lib --target {{.NO_STD_TARGET}}
+      - cargo build --lib --target {{.NO_STD_TARGET}} --all-features
 
   test:
     desc: Run tests (nextest if installed, cargo test otherwise), then doctests
@@ -199,6 +210,7 @@ tasks:
       - task: test
       - task: deny
       - task: msrv
+      - task: build:no-std
       - task: fuzz:build
       - task: fuzz:lint
 
