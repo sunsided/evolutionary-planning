@@ -1,0 +1,49 @@
+{
+  "name": "@sunsided/evolutionary-planning",
+  "version": "0.0.0",
+  "description": "Genetic algorithms, evolution strategies, CMA-ES, MPPI control and multi-objective evolutionary search, in WebAssembly",
+  "keywords": [
+    "genetic-algorithm",
+    "cma-es",
+    "evolution-strategy",
+    "nsga2",
+    "mppi",
+    "optimization",
+    "wasm"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "author": "Markus Mayer",
+  "homepage": "https://github.com/sunsided/evolutionary-planning/tree/main/wasm#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sunsided/evolutionary-planning.git",
+    "directory": "wasm"
+  },
+  "bugs": "https://github.com/sunsided/evolutionary-planning/issues",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "sideEffects": [
+    "./index.js",
+    "./pkg/*.js"
+  ],
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "pkg/evolutionary_planning_wasm.js",
+    "pkg/module.js",
+    "LICENSE-APACHE",
+    "LICENSE-MIT"
+  ],
+  "devDependencies": {
+    "typescript": "^7.0.2"
+  }
+}

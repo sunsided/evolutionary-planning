@@ -98,6 +98,13 @@ assert!(outcome.best_cost() <= 1e-10);
 
 - `sas-plus`: the `sas` module, a GA over SAS+ action sequences with plan repair.
 
+## JavaScript and TypeScript
+
+The directory [`wasm`](https://github.com/sunsided/evolutionary-planning/tree/main/wasm#readme) has
+bindings for browsers and Node: every algorithm, compiled to WebAssembly, with TypeScript
+declarations. They are on npm as
+[`@sunsided/evolutionary-planning`](https://www.npmjs.com/package/@sunsided/evolutionary-planning).
+
 ## License
 
 Licensed under either of
