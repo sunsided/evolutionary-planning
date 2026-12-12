@@ -173,7 +173,13 @@ where
                 .sum();
 
             let individual = self.individual(repaired)?;
-            ranks.push(individual.cost + penalty * distance);
+            // Not for a distance of zero, which an infinite penalty would turn into NaN.
+            let extra = if distance > 0.0 {
+                penalty * distance
+            } else {
+                0.0
+            };
+            ranks.push(individual.cost + extra);
             population.push(individual);
         }
 

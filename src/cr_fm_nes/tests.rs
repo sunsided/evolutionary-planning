@@ -225,30 +225,31 @@ fn converges() {
     }
 }
 
-/// The optimum in a corner of the box is found, and nothing outside is evaluated.
+/// The optimum in a corner of the box is found, and nothing outside is evaluated, also if an
+/// infinite penalty ranks every candidate outside last.
 #[test]
 fn respects_bounds() {
-    let bounds = Bounds::uniform(10, 0.5, 2.0);
-    let config = Config {
-        bounds: Some(bounds.clone()),
-        ..Config::default()
-    };
-    let mut objective = |x: &Vec<f64>| {
-        assert!(bounds.contains(x));
-        sphere(x)
-    };
-    let outcome = CrFmNes::new(alloc::vec![1.0; 10], 0.5, config).minimize(
-        &mut objective,
-        &mut Limits::evaluations(20_000),
-        &mut (),
-        &mut SplitMix64::new(3),
-    );
+    for penalty in [1.0, f64::INFINITY] {
+        let bounds = Bounds::uniform(10, 0.5, 2.0);
+        let config = Config {
+            bounds: Some(bounds.clone()),
+            penalty,
+            ..Config::default()
+        };
+        let mut objective = |x: &Vec<f64>| {
+            assert!(bounds.contains(x));
+            sphere(x)
+        };
+        let outcome = CrFmNes::new(alloc::vec![1.0; 10], 0.5, config).minimize(
+            &mut objective,
+            &mut Limits::evaluations(20_000),
+            &mut (),
+            &mut SplitMix64::new(3),
+        );
 
-    assert!(
-        (outcome.best_cost() - 2.5).abs() < 1e-6,
-        "{}",
-        outcome.best_cost()
-    );
+        let excess = outcome.best_cost() - 2.5;
+        assert!(excess < 1e-6, "penalty {penalty}: {excess}");
+    }
 }
 
 /// Flat costs end the run, and costs without any success do neither panic nor spoil the state.
