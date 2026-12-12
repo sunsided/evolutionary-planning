@@ -67,16 +67,19 @@ use crate::operators::real::Bounds;
 use crate::trajectory::shift_controls;
 use crate::{Objective, sanitize, standard_normal};
 
+use self::guide::Path;
 use self::matrix::Lower;
 use self::model::shift_hessian;
 use self::proposal::Proposal;
 use self::sampler::Sampler;
 
 pub use self::annealing::Annealing;
+pub use self::guide::Guide;
 pub use self::model::{Curvature, Model, ModelUse, optimal_covariance};
 pub use self::noise::Noise;
 
 mod annealing;
+mod guide;
 pub(crate) mod matrix;
 mod model;
 mod noise;
@@ -232,6 +235,8 @@ pub struct Mppi {
     sampler: Sampler,
     /// The updates of one control period.
     annealing: Annealing,
+    /// Moving the plan into one mode of the cost at the start of every [`Mppi::replan`].
+    guide: Option<Guide>,
     /// Estimating a model of the cost before every update of [`Mppi::replan`].
     curvature: Option<Curvature>,
     /// The Hessian estimated last, for the current plan.
@@ -275,6 +280,7 @@ impl Mppi {
             nominal: alloc::vec![0.0; n],
             reference: None,
             annealing: Annealing::NONE,
+            guide: None,
             curvature: None,
             hessian: None,
             stage: 0,
@@ -375,6 +381,25 @@ impl Mppi {
         }
         self.curvature = curvature;
         self.hessian = None;
+    }
+
+    /// Lets guide particles pick one mode of the cost at the start of every [`Mppi::replan`], or
+    /// stops doing so. It takes [`Guide::evaluations`] more evaluations per control period.
+    /// [`Mppi::ask`] knows nothing of it: the particles need many small batches one after the
+    /// other, which is the opposite of one large parallel batch.
+    ///
+    /// The fitted deviations replace [`Config::sigma`] for the sampling of that period only, and
+    /// have no effect under [`Mppi::set_covariance`]. Control effort is still priced by
+    /// `sigma`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter of `guide` is out of its documented range.
+    pub fn set_guide(&mut self, guide: Option<Guide>) {
+        if let Some(guide) = &guide {
+            guide.validate();
+        }
+        self.guide = guide;
     }
 
     /// Samples with the row-major covariance `covariance` over the whole plan (`steps ×
@@ -581,7 +606,7 @@ impl Mppi {
 
         let costs: Vec<f64> = costs.iter().map(|&c| sanitize(c)).collect();
         let effective_samples = self.weights(&costs).map_or(0.0, |weights| {
-            self.nominal = self.average(&weights);
+            self.nominal = weighted_mean(&weights, &self.samples);
             self.smooth();
             self.clamp_nominal();
 
@@ -609,16 +634,103 @@ impl Mppi {
         }
 
         self.stage = 0;
-        let mut min_cost = f64::INFINITY;
+        let mut min_cost = self
+            .guide
+            .map_or(f64::INFINITY, |guide| self.follow(guide, objective, rng));
         for _ in 1..self.annealing.stages {
             min_cost = min_cost.min(self.update(objective, rng).min_cost);
         }
 
         let mut plan = self.update(objective, rng);
         plan.min_cost = plan.min_cost.min(min_cost);
+        if self.guide.is_some() {
+            self.sampler.deviations = self.config.sigma.repeat(self.config.steps);
+        }
         self.stale = true;
 
         plan
+    }
+
+    /// Moves the plan to the end of the best guide particle and fits the noise to its path.
+    /// Returns the cost of the new plan; if every particle failed, nothing changes.
+    fn follow<O, R>(&mut self, guide: Guide, objective: &mut O, rng: &mut R) -> f64
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        self.sampler.scales = self.annealing.scales(0, self.config.steps);
+        let mut best: Option<Path> = None;
+        for particle in 0..guide.particles {
+            let mut start = self.nominal.clone();
+            if particle > 0 {
+                start = self.perturbed(&start, rng);
+            }
+            let path = self.transport(guide, start, objective, rng);
+            if path.end_cost() < best.as_ref().map_or(f64::INFINITY, Path::end_cost) {
+                best = Some(path);
+            }
+        }
+
+        let Some(path) = best else {
+            return f64::INFINITY;
+        };
+        self.sampler.deviations =
+            guide.fit_deviations(&path, &self.config.sigma, self.config.lambda);
+        self.nominal = path.end().to_vec();
+
+        path.end_cost()
+    }
+
+    /// Moves one guide particle from `plan` towards cheaper plans: gradient steps on the
+    /// expected weight `exp(-cost / λ)`, estimated from samples and preconditioned with the
+    /// covariance of the noise.
+    fn transport<O, R>(
+        &self,
+        guide: Guide,
+        mut plan: Vec<f64>,
+        objective: &mut O,
+        rng: &mut R,
+    ) -> Path
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let mut path = Path {
+            costs: alloc::vec![sanitize(objective.evaluate(&plan))],
+            plans: alloc::vec![plan.clone()],
+        };
+        for _ in 0..guide.iterations {
+            let samples: Vec<Vec<f64>> = (0..guide.samples)
+                .map(|_| self.perturbed(&plan, rng))
+                .collect();
+            let effort = self.effort_gradient(&plan);
+            let costs: Vec<f64> = samples
+                .iter()
+                .map(|sample| sanitize(objective.evaluate(sample)) + dot(&effort, sample))
+                .collect();
+            if let Some((weights, _)) = softmin(&costs, self.config.lambda) {
+                for (u, mean) in plan.iter_mut().zip(weighted_mean(&weights, &samples)) {
+                    *u += guide.step * (mean - *u);
+                }
+            }
+
+            path.costs.push(sanitize(objective.evaluate(&plan)));
+            path.plans.push(plan.clone());
+        }
+
+        path
+    }
+
+    /// A sample around `plan`, inside the bounds.
+    fn perturbed<R: Rng + ?Sized>(&self, plan: &[f64], rng: &mut R) -> Vec<f64> {
+        let mut sample: Vec<f64> = plan.iter().map(|_| standard_normal(rng)).collect();
+        self.sampler.color(&mut sample);
+        add(&mut sample, plan);
+        if let Some(bounds) = &self.bounds {
+            bounds.clamp(&mut sample);
+        }
+
+        sample
     }
 
     /// One [`Mppi::ask`] and [`Mppi::tell`], with a model if one is to be estimated.
@@ -776,18 +888,6 @@ impl Mppi {
         );
     }
 
-    /// The weighted average of the samples.
-    fn average(&self, weights: &[f64]) -> Vec<f64> {
-        let mut mean = alloc::vec![0.0; self.nominal.len()];
-        for (weight, sample) in weights.iter().zip(&self.samples) {
-            for (m, v) in mean.iter_mut().zip(sample) {
-                *m += weight * v;
-            }
-        }
-
-        mean
-    }
-
     /// Convolves every control of the plan with the Savitzky-Golay filter over time.
     fn smooth(&mut self) {
         if self.config.smoothing == 0 {
@@ -863,6 +963,18 @@ fn softmin(costs: &[f64], lambda: f64) -> Option<(Vec<f64>, f64)> {
     }
 
     Some((weights, sum))
+}
+
+/// The weighted average of `samples`, of which there is at least one.
+fn weighted_mean(weights: &[f64], samples: &[Vec<f64>]) -> Vec<f64> {
+    let mut mean = alloc::vec![0.0; samples[0].len()];
+    for (weight, sample) in weights.iter().zip(samples) {
+        for (m, v) in mean.iter_mut().zip(sample) {
+            *m += weight * v;
+        }
+    }
+
+    mean
 }
 
 /// A count or an index as a real.

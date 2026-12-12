@@ -1,7 +1,9 @@
 //! MPPI variants against plain MPPI, at equal numbers of rollouts and over several seeds.
 
 use evolutionary_planning::SplitMix64;
-use evolutionary_planning::mppi::{Annealing, Config, Curvature, Mppi, Noise, optimal_covariance};
+use evolutionary_planning::mppi::{
+    Annealing, Config, Curvature, Guide, Mppi, Noise, optimal_covariance,
+};
 
 /// The seeds of every comparison.
 const SEEDS: core::ops::Range<u32> = 0..20;
@@ -140,4 +142,70 @@ fn curvature_helps_on_an_ill_conditioned_cost() {
 
     assert!(shaped < 0.7 * plain, "{shaped} vs {plain}");
     assert!(reduced < 0.3 * shaped, "{reduced} vs {shaped}");
+}
+
+/// The path of a robot that moves forward at constant speed and steers sideways with the plan:
+/// `(cost, collided)`. A disc of radius `0.5` lies straight ahead at a distance of `1.5`, and
+/// the robot should stay near the line through its centre.
+fn pass_obstacle(plan: &[f64]) -> (f64, bool) {
+    let (mut x, mut y, mut cost, mut collided) = (0.0, 0.0, 0.0, false);
+    for u in plan {
+        x += 0.15;
+        y += 0.15 * u;
+        collided |= (x - 1.5) * (x - 1.5) + y * y < 0.25;
+        cost += 0.1 * y * y + 0.02 * u * u;
+    }
+
+    (cost + if collided { 100.0 } else { 0.0 }, collided)
+}
+
+/// In how many of all runs, over the seeds and a range of deviations and temperatures, the plan
+/// after one control period of 512 rollouts on [`pass_obstacle`] collides.
+fn collisions(guide: Option<Guide>) -> usize {
+    let samples = 512 - guide.map_or(0, |guide| guide.evaluations());
+    let settings = [0.5, 1.0, 1.5]
+        .iter()
+        .flat_map(|&sigma| [0.02, 0.1, 0.5].map(|lambda| (sigma, lambda)));
+
+    settings
+        .flat_map(|setting| SEEDS.map(move |seed| (setting, seed)))
+        .filter(|&((sigma, lambda), seed)| {
+            let mut controller = Mppi::new(Config {
+                steps: 20,
+                sigma: vec![sigma],
+                samples,
+                lambda,
+                persistence: 1.0,
+                ..Config::default()
+            });
+            controller.set_guide(guide);
+            let mut evaluations = 0;
+            let mut cost = |u: &Vec<f64>| {
+                evaluations += 1;
+                pass_obstacle(u).0
+            };
+            let plan = controller.replan(&mut cost, &mut SplitMix64::new(seed.into()));
+            assert_eq!(evaluations, 512);
+
+            pass_obstacle(&plan.controls).1
+        })
+        .count()
+}
+
+/// The average of plans that pass an obstacle on either side runs into it; a guide picks one
+/// side first.
+#[test]
+fn guide_picks_one_side_of_an_obstacle() {
+    let plain = collisions(None);
+    for particles in [1, 4] {
+        let guided = collisions(Some(Guide {
+            particles,
+            samples: 32 / particles,
+            ..Guide::default()
+        }));
+        assert!(
+            10 * guided < plain,
+            "{guided} vs {plain} with {particles} particles"
+        );
+    }
 }
