@@ -62,6 +62,33 @@ impl Sampler {
         }
     }
 
+    /// Replaces a gradient with respect to the perturbation by one with respect to the noise,
+    /// `Lᵀ · gradient`.
+    pub(super) fn color_transposed(&self, gradient: &mut [f64]) {
+        for (i, value) in gradient.iter_mut().enumerate() {
+            *value *= self.scales[i / self.per_step];
+        }
+
+        if let Some(full) = &self.full {
+            full.multiply_transposed(gradient, 0, 1);
+            return;
+        }
+
+        for (value, deviation) in gradient.iter_mut().zip(&self.deviations) {
+            *value *= deviation;
+        }
+
+        if let Some(controls) = &self.controls {
+            for t in 0..self.scales.len() {
+                controls.multiply_transposed(gradient, t * self.per_step, 1);
+            }
+        }
+
+        if let Some(time) = &self.time {
+            (0..self.per_step).for_each(|c| time.multiply_transposed(gradient, c, self.per_step));
+        }
+    }
+
     /// Replaces a perturbation by the noise it comes from, `L⁻¹ · perturbation`.
     pub(super) fn whiten(&self, perturbation: &mut [f64]) {
         for (i, value) in perturbation.iter_mut().enumerate() {

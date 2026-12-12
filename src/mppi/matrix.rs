@@ -46,6 +46,15 @@ impl Lower {
         }
     }
 
+    /// Replaces `x` by `Lᵀ x`, addressed as in [`Lower::multiply`].
+    pub(crate) fn multiply_transposed(&self, values: &mut [f64], offset: usize, stride: usize) {
+        for i in 0..self.n {
+            values[offset + i * stride] = (i..self.n)
+                .map(|k| self.entries[k * self.n + i] * values[offset + k * stride])
+                .sum();
+        }
+    }
+
     /// Replaces `x` by `L⁻¹ x`, addressed as in [`Lower::multiply`].
     pub(crate) fn solve(&self, values: &mut [f64], offset: usize, stride: usize) {
         for i in 0..self.n {
@@ -87,6 +96,9 @@ mod tests {
         assert_eq!(x, [9.0, 1.0, 9.0, 3.0]);
         l.solve_transposed(&mut x, 1, 2);
         assert_eq!(x, [9.0, -0.25, 9.0, 1.5]);
+
+        l.multiply_transposed(&mut x, 1, 2);
+        assert_eq!(x, [9.0, 1.0, 9.0, 3.0]);
 
         assert_eq!(Lower::cholesky(&[1.0, 2.0, 2.0, 1.0], 2), None);
     }

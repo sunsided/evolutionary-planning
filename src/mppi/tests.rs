@@ -493,3 +493,119 @@ fn annealed_replan_is_ask_and_tell_per_stage() {
         by_hand.advance();
     }
 }
+
+/// With the exact derivatives of a quadratic cost every weight is equal, so the mean of a few
+/// samples is the optimum plus sampling noise only, whatever the sampler looks like.
+#[test]
+fn exact_model_equalises_the_weights() {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        sigma: alloc::vec![0.5, 0.8],
+        samples: 500,
+        lambda: 0.05,
+        ..Config::default()
+    });
+    mppi.set_nominal(alloc::vec![0.4, -0.3, 0.0, 2.0]);
+    let model = Model {
+        center: alloc::vec![0.0; 4],
+        gradient: alloc::vec![-1.0; 4],
+        hessian: crate::cmaes::eigen::identity(4),
+    };
+    let costs: Vec<f64> = mppi
+        .ask_with_model(&model, &mut SplitMix64::new(15))
+        .iter()
+        .map(quadratic(1.0))
+        .collect();
+    let plan = mppi.tell(&costs);
+
+    assert!((plan.effective_samples - 500.0).abs() < 1e-6);
+    let optimum = [0.25 / 0.30, 0.64 / 0.69].repeat(2);
+    assert_close(&plan.controls, &optimum, 0.05);
+}
+
+/// A wrong model does not move the optimum; neither do correlated noise and annealing on top.
+#[test]
+fn wrong_models_are_corrected() {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        sigma: alloc::vec![0.5, 0.5],
+        samples: 200_000,
+        lambda: 0.5,
+        ..Config::default()
+    });
+    let model = Model {
+        center: alloc::vec![0.1; 4],
+        gradient: alloc::vec![-0.5, 0.2, 0.0, -1.0],
+        hessian: [0.5, -0.4, 2.0, 0.0]
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &h)| {
+                let mut row = [0.0; 4];
+                row[i] = h;
+                row
+            })
+            .collect(),
+    };
+    let costs: Vec<f64> = mppi
+        .ask_with_model(&model, &mut SplitMix64::new(16))
+        .iter()
+        .map(quadratic(1.0))
+        .collect();
+    let plan = mppi.tell(&costs);
+    assert_close(&plan.controls, &[0.25 / 0.75; 4], 0.01);
+
+    // Two steps correlated by r move along (1, 1) with variance σ² (1 + r).
+    mppi.set_nominal(alloc::vec![0.0; 4]);
+    mppi.set_noise(Noise::LowPass {
+        cutoff: 0.2,
+        order: 1,
+    });
+    mppi.set_annealing(Annealing {
+        horizon_decay: f64::INFINITY,
+        ..Annealing::default()
+    });
+    let costs: Vec<f64> = mppi
+        .ask_with_model(&model, &mut SplitMix64::new(17))
+        .iter()
+        .map(quadratic(1.0))
+        .collect();
+    let w = libm::tan(0.1 * core::f64::consts::PI);
+    let variance = 0.25 * (1.0 + 1.0 / (1.0 + w));
+    let expected = variance / (0.5 + variance);
+    assert_close(&mppi.tell(&costs).controls, &[expected; 4], 0.01);
+}
+
+/// Estimated models cost their pairs of rollouts and nothing else, and every rollout stays inside
+/// the bounds.
+#[test]
+fn estimated_models_count_their_rollouts() {
+    for usage in [ModelUse::Covariance, ModelUse::Proposal] {
+        let mut mppi = Mppi::new(Config {
+            steps: 4,
+            samples: 40,
+            bounds: Some(alloc::vec![(-0.4, 0.4)]),
+            ..Config::default()
+        });
+        mppi.set_curvature(Some(Curvature {
+            usage,
+            pairs: 30,
+            ..Curvature::default()
+        }));
+        mppi.set_annealing(Annealing {
+            stages: 2,
+            ..Annealing::default()
+        });
+
+        let mut evaluations = 0;
+        let mut rng = SplitMix64::new(18);
+        for _ in 0..3 {
+            let mut cost = |u: &Vec<f64>| {
+                evaluations += 1;
+                assert!(u.iter().all(|x| x.abs() <= 0.4));
+                quadratic(1.0)(u)
+            };
+            mppi.replan(&mut cost, &mut rng);
+        }
+        assert_eq!(evaluations, 3 * 2 * (40 + 2 * 30));
+    }
+}

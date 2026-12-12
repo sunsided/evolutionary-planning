@@ -31,7 +31,7 @@
 //! assert!(outcome.best_cost() <= 1e-10);
 //! ```
 
-mod eigen;
+pub(crate) mod eigen;
 mod params;
 mod termination;
 

@@ -68,14 +68,19 @@ use crate::trajectory::shift_controls;
 use crate::{Objective, sanitize, standard_normal};
 
 use self::matrix::Lower;
+use self::model::shift_hessian;
+use self::proposal::Proposal;
 use self::sampler::Sampler;
 
 pub use self::annealing::Annealing;
+pub use self::model::{Curvature, Model, ModelUse, optimal_covariance};
 pub use self::noise::Noise;
 
 mod annealing;
 pub(crate) mod matrix;
+mod model;
 mod noise;
+mod proposal;
 mod sampler;
 
 /// Parameters of an [`Mppi`] controller.
@@ -227,6 +232,10 @@ pub struct Mppi {
     sampler: Sampler,
     /// The updates of one control period.
     annealing: Annealing,
+    /// Estimating a model of the cost before every update of [`Mppi::replan`].
+    curvature: Option<Curvature>,
+    /// The Hessian estimated last, for the current plan.
+    hessian: Option<Vec<f64>>,
     /// The number of updates since the period began, at most the last stage.
     stage: usize,
     /// The sampled sequences before clamping: the importance weights and the average are defined
@@ -266,6 +275,8 @@ impl Mppi {
             nominal: alloc::vec![0.0; n],
             reference: None,
             annealing: Annealing::NONE,
+            curvature: None,
+            hessian: None,
             stage: 0,
             samples: empty.clone(),
             candidates: empty,
@@ -348,6 +359,24 @@ impl Mppi {
         self.asked = false;
     }
 
+    /// Estimates a [`Model`] of the cost before every update of [`Mppi::replan`], or stops doing so.
+    /// It takes 2 × [`Curvature::pairs`] more evaluations per update. [`Mppi::ask`] does not
+    /// estimate anything; use [`Mppi::set_covariance`] or [`Mppi::ask_with_model`] there.
+    ///
+    /// [`ModelUse::Covariance`] replaces every other setting of the noise except the annealing
+    /// schedule, like [`Mppi::set_covariance`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if a parameter of `curvature` is out of its documented range.
+    pub fn set_curvature(&mut self, curvature: Option<Curvature>) {
+        if let Some(curvature) = &curvature {
+            curvature.validate();
+        }
+        self.curvature = curvature;
+        self.hessian = None;
+    }
+
     /// Samples with the row-major covariance `covariance` over the whole plan (`steps ×
     /// controls` rows), until it is replaced or [`Mppi::clear_covariance`] is called. It
     /// overrides every other setting of the noise except the annealing schedule.
@@ -428,6 +457,7 @@ impl Mppi {
         self.set_nominal(alloc::vec![0.0; self.nominal.len()]);
         self.executed.clear();
         self.reference = None;
+        self.hessian = None;
     }
 
     /// Moves the plan on by one control period, after its first control was executed: every
@@ -450,6 +480,10 @@ impl Mppi {
             .reference
             .as_ref()
             .map(|reference| shift_controls(reference, per_step));
+        self.hessian = self
+            .hessian
+            .as_ref()
+            .map(|hessian| shift_hessian(hessian, self.nominal.len(), per_step));
         self.asked = false;
         self.stage = 0;
         self.stale = false;
@@ -485,6 +519,43 @@ impl Mppi {
             }
             correction += dot(&effort, sample);
             self.corrections[k] = correction;
+        }
+        self.clamp_candidates();
+        self.asked = true;
+
+        &self.candidates
+    }
+
+    /// Samples like [`Mppi::ask`], but around the solution of `model`: variance-reduced MPPI
+    /// (Schramm et al., 2026).
+    ///
+    /// For a quadratic cost the optimal distribution is a Gaussian in closed form. The samples
+    /// are drawn from the one for `model`, and their weights only correct what the model misses.
+    /// The update converges to the same plan as without a model, from fewer samples the better
+    /// the model fits; if it is exact, all weights are equal. Directions of negative curvature
+    /// are treated as flat. There are no exploring samples.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the dimensions of `model` do not match the plan or it is not finite.
+    pub fn ask_with_model<R: Rng + ?Sized>(&mut self, model: &Model, rng: &mut R) -> &[Vec<f64>] {
+        self.assert_plan(&model.center);
+        self.assert_plan(&model.gradient);
+        assert_square_symmetric(&model.hessian, self.nominal.len());
+        self.sampler.scales = self.annealing.scales(self.stage, self.config.steps);
+
+        let effort = self.effort_gradient(&self.nominal);
+        let gradient = model.gradient_at(&self.nominal);
+        let proposal = Proposal::new(
+            &self.sampler,
+            &gradient,
+            &effort,
+            &model.hessian,
+            self.config.lambda,
+        );
+        for (sample, correction) in self.samples.iter_mut().zip(&mut self.corrections) {
+            *correction = proposal.sample(&self.sampler, sample, rng);
+            add(sample, &self.nominal);
         }
         self.clamp_candidates();
         self.asked = true;
@@ -550,19 +621,87 @@ impl Mppi {
         plan
     }
 
-    /// One [`Mppi::ask`] and [`Mppi::tell`].
+    /// One [`Mppi::ask`] and [`Mppi::tell`], with a model if one is to be estimated.
     fn update<O, R>(&mut self, objective: &mut O, rng: &mut R) -> Plan
     where
         O: Objective<Vec<f64>> + ?Sized,
         R: Rng + ?Sized,
     {
-        let costs: Vec<f64> = self
-            .ask(rng)
+        let model = self
+            .curvature
+            .map(|curvature| self.estimate(curvature, objective, rng));
+        let candidates = match model {
+            Some((ModelUse::Proposal, model)) => self.ask_with_model(&model, rng),
+            Some((ModelUse::Covariance, model)) => {
+                self.set_covariance(&self.covariance_for(&model.hessian));
+                self.ask(rng)
+            }
+            None => self.ask(rng),
+        };
+        let costs: Vec<f64> = candidates
             .iter()
             .map(|candidate| objective.evaluate(candidate))
             .collect();
 
         self.tell(&costs)
+    }
+
+    /// Estimates a model of the cost around the plan, with the Hessian averaged over updates.
+    fn estimate<O, R>(
+        &mut self,
+        curvature: Curvature,
+        objective: &mut O,
+        rng: &mut R,
+    ) -> (ModelUse, Model)
+    where
+        O: Objective<Vec<f64>> + ?Sized,
+        R: Rng + ?Sized,
+    {
+        let deviations: Vec<f64> = self
+            .config
+            .sigma
+            .iter()
+            .map(|sigma| curvature.spread * sigma)
+            .collect();
+        let bounds = self.bounds.as_ref();
+        let mut inside = |plan: &Vec<f64>| {
+            let mut plan = plan.clone();
+            if let Some(bounds) = bounds {
+                bounds.clamp(&mut plan);
+            }
+            objective.evaluate(&plan)
+        };
+        let mut model = Model::estimate(
+            &mut inside,
+            &self.nominal,
+            &deviations.repeat(self.config.steps),
+            curvature.pairs,
+            rng,
+        );
+
+        if let Some(previous) = &self.hessian {
+            for (new, old) in model.hessian.iter_mut().zip(previous) {
+                *new = (1.0 - curvature.smoothing) * *new + curvature.smoothing * old;
+            }
+        }
+        self.hessian = Some(model.hessian.clone());
+
+        (curvature.usage, model)
+    }
+
+    /// The [`optimal_covariance`] for a rollout cost with the given Hessian plus the implicit
+    /// control cost, with the determinant of the configured independent noise.
+    fn covariance_for(&self, hessian: &[f64]) -> Vec<f64> {
+        let sigma = &self.config.sigma;
+        let n = self.nominal.len();
+        let mut total = hessian.to_vec();
+        for i in 0..n {
+            let deviation = sigma[i % sigma.len()];
+            total[i * n + i] += self.config.lambda / (deviation * deviation);
+        }
+        let mean_log = sigma.iter().map(|&s| libm::log(s)).sum::<f64>() / real(sigma.len());
+
+        optimal_covariance(&total, libm::exp(mean_log))
     }
 
     /// The normalised importance weights of the samples, or `None` if every cost is `+∞`.
@@ -754,12 +893,9 @@ fn add(a: &mut [f64], b: &[f64]) {
 /// Panics if `matrix` is not a symmetric row-major `n × n` matrix.
 fn assert_square_symmetric(matrix: &[f64], n: usize) {
     assert_eq!(matrix.len(), n * n, "matrix of the wrong size");
-    let symmetric = (0..n).all(|i| {
-        (0..i).all(|j| {
-            let (a, b) = (matrix[i * n + j], matrix[j * n + i]);
-            (a - b).abs() <= 1e-9 * (a.abs() + b.abs())
-        })
-    });
+    let largest = matrix.iter().fold(0.0, |max: f64, x| max.max(x.abs()));
+    let symmetric = (0..n)
+        .all(|i| (0..i).all(|j| (matrix[i * n + j] - matrix[j * n + i]).abs() <= 1e-9 * largest));
     assert!(symmetric, "the matrix must be symmetric");
 }
 
