@@ -24,14 +24,17 @@ applyTo: ".github/workflows/**,Taskfile.dist.yaml,**/Taskfile.dist.yaml,.pre-com
   bound to both. Deploy jobs run in their own tag-restricted environment, and `needs:` a
   verification job.
 - CI jobs: `branch`, `fmt`, `clippy`, `style`, `doc`, `test` (Linux only), `coverage`,
-  `deny`, `msrv`, `semver`, `fuzz`, plus `actionlint` and `zizmor` in `actions-lint.yml`.
+  `deny`, `msrv`, `semver`, `fuzz`, `crosscheck`, plus `actionlint` and `zizmor` in `actions-lint.yml`.
 - `msrv` checks the library only (`cargo hack check --rust-version --all-features`, no
   `--all-targets`): dev-dependencies may need a newer Rust. Do not add `--all-targets` back.
 - `fuzz/` is a separate nightly workspace. Its tasks live in `fuzz/Taskfile.dist.yaml`,
   included as `fuzz:`; CI's `fuzz` job mirrors `task fuzz:build` and `task fuzz:lint`.
+- `crosscheck/` is a separate workspace too, so that its reference implementations never become
+  dependencies of the library. CI's `crosscheck` job mirrors `task crosscheck:test` and
+  `task crosscheck:lint`.
 - `search-core` and `sas-plus` are plain crates.io dependencies: no subdirectory layout, no
   `working-directory` defaults.
-- `Cargo.lock` is not tracked (library crate; `fuzz/Cargo.lock` neither), so no step uses
+- `Cargo.lock` is not tracked (library crate; neither are those of `fuzz/` and `crosscheck/`), so no step uses
   `--locked`. CI resolves fresh from crates.io.
 - `scripts/check-branch.sh` is the single definition of allowed branch names. It is used by
   the Taskfile, the hook and the CI `branch` job.

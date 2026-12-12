@@ -1,0 +1,31 @@
+# Included from the root Taskfile as `crosscheck:` with dir: crosscheck.
+# crosscheck/ is a separate workspace: its reference implementations are not dependencies of the
+# library.
+version: '3'
+
+tasks:
+  test:
+    desc: Compare CMA-ES with fcmaes-core and recorded results of pycma
+    cmds:
+      - cargo test
+
+  table:
+    desc: Print the comparison table of docs/design.md (takes about ten minutes)
+    cmds:
+      - cargo run --release
+
+  fmt:
+    desc: Format the cross-check crate (separate workspace, not covered by cargo fmt --all)
+    cmds:
+      - cargo fmt --all
+
+  lint:
+    desc: Format check and clippy for the cross-check crate
+    cmds:
+      - cargo fmt --all --check
+      - cargo clippy --all-targets -- -D warnings
+
+  clean:
+    desc: Remove the build output of the cross-check crate
+    cmds:
+      - cargo clean

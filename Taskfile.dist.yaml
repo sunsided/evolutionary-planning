@@ -10,6 +10,10 @@ includes:
     taskfile: fuzz/Taskfile.dist.yaml
     dir: fuzz
     optional: true
+  crosscheck:
+    taskfile: crosscheck/Taskfile.dist.yaml
+    dir: crosscheck
+    optional: true
 
 vars:
   # Prefer cargo-nextest when installed; fall back to cargo test.
@@ -66,6 +70,7 @@ tasks:
     cmds:
       - cargo fmt --all
       - task: fuzz:fmt
+      - task: crosscheck:fmt
 
   fmt:check:
     desc: Check formatting without modifying files
@@ -201,10 +206,13 @@ tasks:
       - task: msrv
       - task: fuzz:build
       - task: fuzz:lint
+      - task: crosscheck:test
+      - task: crosscheck:lint
 
   clean:
     desc: Remove build output, including fuzz builds (keeps fuzz corpora and crash artifacts)
     cmds:
       - cargo clean
       - task: fuzz:clean
+      - task: crosscheck:clean
       - rm -f lcov.info
