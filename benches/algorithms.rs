@@ -1,7 +1,7 @@
 //! Benchmarks of the hot paths: a CMA-ES generation and a full CMA-ES run, GA, DE and NSGA-II
 //! runs at fixed budgets, NSGA-III and MOEA/D on DTLZ2, non-dominated sorting and
-//! hypervolume, MAP-Elites insertion, RHEA decisions, STL robustness, an online trajectory
-//! replan, graph path planning, the SAS+ plan GA (feature `sas-plus`) and the intersection
+//! hypervolume, MAP-Elites insertion, RHEA decisions, STL robustness, online trajectory
+//! replans with CMA-ES and MPPI, graph path planning, the SAS+ plan GA (feature `sas-plus`) and the intersection
 //! objective.
 //!
 //! Budgets are fixed, so each sample measures the same amount of work; results are seeded.
@@ -15,6 +15,7 @@ use evolutionary_planning::de::{Config as DeConfig, De};
 use evolutionary_planning::ga::{Config as GaConfig, Ga, Operators};
 use evolutionary_planning::map_elites::{Config as QdConfig, Grid as QdGrid, MapElites};
 use evolutionary_planning::moead::{Config as MoeadConfig, Moead};
+use evolutionary_planning::mppi::{Config as MppiConfig, Mppi};
 use evolutionary_planning::nsga2::{Config as Nsga2Config, Nsga2};
 use evolutionary_planning::nsga3::{Config as Nsga3Config, Nsga3};
 use evolutionary_planning::operators::discrete::{BitFlip, RandomBits};
@@ -341,7 +342,21 @@ fn bench_graph(c: &mut Criterion) {
     });
 }
 
-/// One online trajectory replan of 20 steps with two controls.
+/// The cost of a 2D point mass driven to the origin by 20 steps of two accelerations.
+fn point_mass(u: &[f64]) -> f64 {
+    let (mut x, mut v, mut cost) = ([1.0, -1.0], [0.0, 0.0], 0.0);
+    for a in u.chunks(2) {
+        for k in 0..2 {
+            v[k] += 0.1 * a[k];
+            x[k] += 0.1 * v[k];
+            cost += x[k] * x[k] + 0.01 * a[k] * a[k];
+        }
+    }
+
+    cost
+}
+
+/// One replan of 20 steps with two controls and 300 rollouts: CMA-ES and MPPI.
 fn bench_trajectory(c: &mut Criterion) {
     c.bench_function("trajectory/replan/20x2-300", |b| {
         let mut planner = OnlineOptimizer::new(TrajectoryConfig {
@@ -350,20 +365,17 @@ fn bench_trajectory(c: &mut Criterion) {
             ..TrajectoryConfig::default()
         });
         let mut rng = SplitMix64::new(1);
-        b.iter(|| {
-            let rollout = |u: &Vec<f64>| {
-                let (mut x, mut v, mut cost) = ([1.0, -1.0], [0.0, 0.0], 0.0);
-                for a in u.chunks(2) {
-                    for k in 0..2 {
-                        v[k] += 0.1 * a[k];
-                        x[k] += 0.1 * v[k];
-                        cost += x[k] * x[k] + 0.01 * a[k] * a[k];
-                    }
-                }
-                cost
-            };
-            black_box(planner.replan(&mut { rollout }, None, &mut rng))
+        b.iter(|| black_box(planner.replan(&mut |u: &Vec<f64>| point_mass(u), None, &mut rng)));
+    });
+    c.bench_function("mppi/replan/20x2-300", |b| {
+        let mut controller = Mppi::new(MppiConfig {
+            steps: 20,
+            sigma: vec![0.5; 2],
+            samples: 300,
+            ..MppiConfig::default()
         });
+        let mut rng = SplitMix64::new(1);
+        b.iter(|| black_box(controller.replan(&mut |u: &Vec<f64>| point_mass(u), &mut rng)));
     });
 }
 

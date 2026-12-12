@@ -14,6 +14,8 @@ applyTo: ".github/workflows/**,Taskfile.dist.yaml,**/Taskfile.dist.yaml,.pre-com
 - `dtolnay/rust-toolchain` is pinned to a `master` commit (`# master`) and always gets an
   explicit `toolchain:` input. Its `stable`/`nightly` branches are not tags, and Dependabot
   cannot follow them: it re-pinned the `nightly` use to the `stable` commit.
+  Keep the `# zizmor: ignore[ref-version-mismatch]` next to it: the branch moves on after every
+  pin, and Dependabot cannot update a pin without a version.
 - The workflow sets `permissions: {}` at the top, and each job sets the least privilege it
   needs. Every `actions/checkout` sets `persist-credentials: false`.
 - No `pull_request_target`. No `${{ github.event.* }}` or other untrusted expressions

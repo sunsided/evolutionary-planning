@@ -28,13 +28,13 @@ In scope, grouped by family:
   population-of-one case) over a caller-supplied forward model; finite-trace signal temporal
   logic (STL) robustness as fitness or constraint, plus evolutionary fitting of STL thresholds
   from demonstrations; GA path planning on graphs and grids; online trajectory optimisation
-  with warm-started CMA-ES; GA over SAS+ action sequences with plan repair (feature
+  with warm-started CMA-ES; model predictive path integral control (MPPI); GA over SAS+ action sequences with plan repair (feature
   `sas-plus`); a multi-robot intersection benchmark; an evolutionary programmer that evolves
   GA configurations; tree-based genetic programming over a caller's operator language.
 
 Out of scope: neural networks or learned world models (the forward model is the caller's),
 LLM-driven variation (EvoPlan's neural part), parallel evaluation (the crate is `no_std`; a
-caller can evaluate a batch in parallel through the ask-and-tell CMA-ES interface), and
+caller can evaluate a batch in parallel through the ask-and-tell interface of CMA-ES or MPPI), and
 typed or grammar-constrained GP (the `gp` module is untyped: every function accepts every
 subtree).
 
@@ -80,7 +80,7 @@ Every population run (GA, diffusion, RMHC, ES, CMA-ES, IPOP, DE, RADES, NSGA-II/
 MOEA/D, MAP-Elites, the SAS+ and path solvers) takes a `search_core::Budget<Stats>`;
 `Limits` (evaluations, generations, target cost) implements it, and so does any `FnMut(&Stats) -> bool`, which lets a `std` caller add a
 deadline. Planners that work per decision take a plain evaluation count instead: RHEA
-(`Config::evaluations` per decision), the online trajectory optimiser (per replan), STL
+(`Config::evaluations` per decision), the online trajectory optimiser and MPPI (per replan), STL
 fitting and the evolutionary programmer (per run). The budget is asked **before every
 objective evaluation**, so a limit of `n`
 evaluations performs exactly `n`. When a budget stops a run in the middle of a generation the
@@ -103,7 +103,7 @@ graph TD
     memetic[memetic: local search, HyGLEAM adaptation]
     multi[pareto, nsga2, nsga3, moead]
     qd[map_elites]
-    bridges[rhea, stl, trajectory, graph_path, sas, programmer, gp]
+    bridges[rhea, stl, trajectory, mppi, graph_path, sas, programmer, gp]
     problems[problems: benchmarks, intersection]
     core --> ops --> single --> memetic
     ops --> multi
@@ -278,6 +278,24 @@ previous solution shifted by one step (warm start), σ kept from the previous ru
 and, when a `WarmStartLibrary` holds a solution for a nearby task descriptor, that solution as
 the initial mean (Yue et al.'s pre-motion library, transferred from DE to CMA-ES).
 
+### Model predictive path integral control (MPPI)
+
+Algorithms 1 and 2 of Williams et al. (2018). Each update samples `K` sequences
+`v = û + ε`, `ε ~ N(0, Σ)` with a diagonal `Σ`, where `û` is the current plan, or zero for a
+small exploring fraction. The caller's objective returns the rollout cost `S(v)` (running and
+terminal cost together), and the plan becomes `Σ w v` with
+`w ∝ exp(-(S(v) + c(v)) / λ)`. The importance cost
+`c(v) = λ ((û - αu)ᵀ Σ⁻¹ v - ½ ûᵀ Σ⁻¹ û)` corrects for sampling around `û` instead of the base
+controls `αu`; it is what prices control effort (`α = 0`) or changes to the plan (`α = 1`).
+A quadratic Savitzky-Golay filter then smooths the plan over time, with the executed controls as
+its past, and the plan is clamped into the bounds.
+
+The module takes an `Objective<Vec<f64>>` like `trajectory`, not RHEA's `ForwardModel`: the
+method needs only the cost of a whole rollout, and `ForwardModel` has no terminal cost. It is
+separate from `OnlineOptimizer` because the state it carries (a plan, no covariance) and its
+result (an average that was never evaluated, not the best sample) differ. `Plan` therefore
+reports the cheapest sample's cost and the effective sample size, the number to tune `λ` by.
+
 ### Graph and grid paths
 
 Genome: a simple path (no repeated vertex) from start to goal in a caller graph. Init:
@@ -354,6 +372,10 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 - MAP-Elites: every elite lies in its own cell and is the cheapest genome ever offered there.
 - SAS+: GA plans validated with `Task::validate_plan` (costs equal, never below the optimum)
   for every decoding and repair mode.
+- MPPI: the closed-form optimum of a quadratic cost from several plans, for every combination
+  of base distribution and exploring fraction; the limits of small and large temperatures;
+  failed rollouts; bounds; the published Savitzky-Golay weights; a point mass that follows a
+  moving target.
 - STL: every operator by hand, robustness sign against brute-force Boolean semantics, and an
   NSGA-II front under an STL constraint that satisfies it.
 - GLEAM chains: a diffusion-model run evolves a typed move/turn program to a target.
@@ -379,6 +401,15 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 - **2309.07633**: the paper's DE + LHS + pre-motion library is implemented in `de`; the same
   library also warm-starts CMA-ES in `trajectory` for ES-based online
   trajectory optimisation. No centroidal dynamics.
+- **MPPI**: Algorithm 1 of the paper adds the perturbation and the cost `γ uᵀ Σ⁻¹ v` for
+  exploring samples too, although those are drawn around zero. Here the plan is the average of
+  the sequences `v` themselves, and every sample carries the exact density ratio of the
+  distribution it was drawn from, so exploring does not bias the update (checked by a test).
+  The paper's `α` names both the base distribution and the exploring fraction; they are the
+  separate parameters `persistence` and `exploration`. The filter smooths the whole plan (the
+  paper's section on control smoothing), not only the update (its Algorithm 1). The plan is
+  clamped after each update, which the paper leaves to the dynamics, so it cannot drift away
+  from the bounds.
 - **EvoPlan**: no LLM. STL constraints are fitted by CMA-ES over the thresholds of a
   caller-supplied template, not by program edits over a grammar.
 - **Evolutionary Programmer**: an 18-bit genome over this crate's operator library instead of
@@ -398,6 +429,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 | Hansen, *The CMA Evolution Strategy: A Tutorial* (arXiv:1604.00772) | Fig. 6, Table 1 (2016 defaults with negative weights), Appendix B.2 lazy eigendecomposition, B.3 termination criteria, B.5 penalisation (63) | `cmaes` | Jacobi instead of LAPACK; IPOP from Auger and Hansen (2005), referenced by the tutorial |
 | Olesen, Nguyen, Palm, Risi, *Evolutionary Planning in Latent Space* (arXiv:2011.11293) | RMHC over a forward model, shift buffering, undiscounted return | `rhea`, `hill_climb` | the model is the caller's (no VAE/MDRNN); costs instead of rewards |
 | Yue et al., *Evolutionary-Based Online Motion Planning Framework for Quadruped Robot Jumping* (arXiv:2309.07633) | DE with Latin hypercube initialisation, pre-motion warm-start library with a distance threshold | `de`, `trajectory` | the paper's DE is implemented; its warm-start library is additionally used with CMA-ES for online trajectory re-planning (the brief asked for ES); no centroidal dynamics |
+| Williams, Drews, Goldfain, Rehg, Theodorou, *Information Theoretic Model Predictive Control: Theory and Applications to Autonomous Driving* (arXiv:1707.02342) | Algorithms 1 and 2: importance-weighted control updates, base distribution, exploring samples, clamped controls, Savitzky-Golay smoothing, receding horizon | `mppi` | exact importance weights for exploring samples, diagonal `Σ`; no GPU rollouts (ask/tell instead) |
 | Lou, Ding, Wu, *Evolutionary Programmer* (arXiv:2204.02970) | GA over a bit-string encoding of operator choices and parameters; linear ranking 0.8..1.2 | `programmer`, `gp` | smaller operator library (our GA's operators), graph path planning instead of UAV splines; tree GP over planning programs added as the program-evolution counterpart |
 | Nukapotula et al., *EvoPlan* (arXiv:2607.06724) | STL robustness as constraint and shield; mining score for STL from D+/D−; fitness cascade (valid plans best, invalid ranked by executable fraction) | `stl`, `sas` | no LLM; threshold fitting of a template instead of LLM program edits |
 | Parque, *A Hybrid Evolutionary Approach for Multi Robot Coordinated Planning at Intersections* (arXiv:2412.01082) | RADES (eqs. 5–11), lattice roadmaps parameterised by `(b_i, h_i)` | `de::rades`, `problems::intersection` | prioritised space-time search instead of dRRT* |
