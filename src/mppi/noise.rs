@@ -95,7 +95,9 @@ impl Noise {
                     "a low-pass filter needs a cutoff in (0, 1) and an order"
                 );
                 let bands = 4096.max(8 * steps);
-                let edge = libm::tan(0.5 * PI * cutoff);
+                // A cutoff below the first band would leave no power at all. Noise that slow is
+                // constant over the plan either way.
+                let edge = libm::tan(0.5 * PI * cutoff.max(0.5 / real(bands)));
                 (0..bands)
                     .map(|band| {
                         let frequency = (real(band) + 0.5) / real(bands);
@@ -117,11 +119,12 @@ impl Noise {
                     .map(|n| {
                         let frequency = real(n) / real(steps);
                         let lowest = 1.0 / real(steps);
-                        // Harmonics other than the ends stand for a pair ±f.
+                        // Harmonics other than the ends stand for a pair ±f. The power is
+                        // relative to the lowest one, which keeps large exponents finite.
                         let pair = if n == 0 || n == steps { 1.0 } else { 2.0 };
                         (
                             frequency,
-                            pair * libm::pow(frequency.max(lowest), -exponent),
+                            pair * libm::pow((frequency / lowest).max(1.0), -exponent),
                         )
                     })
                     .collect()
@@ -174,6 +177,35 @@ mod tests {
                 }
             }
             assert!(Noise::Colored { exponent: 6.0 }.factor(steps).is_some());
+        }
+    }
+
+    /// Every parameter in the documented ranges gives a usable factor, also those with hardly any
+    /// power left, and the noise is nearly the same at neighbouring steps then.
+    #[test]
+    fn extreme_parameters_factorise() {
+        for steps in [1, 2, 20, 1000] {
+            for noise in [
+                Noise::LowPass {
+                    cutoff: 1e-6,
+                    order: 1,
+                },
+                Noise::LowPass {
+                    cutoff: 1e-6,
+                    order: 32,
+                },
+                Noise::LowPass {
+                    cutoff: f64::MIN_POSITIVE,
+                    order: u32::MAX,
+                },
+                Noise::Colored { exponent: 1e6 },
+            ] {
+                assert!(noise.factor(steps).is_some(), "{noise:?}, {steps} steps");
+                if steps >= 20 {
+                    let neighbour = noise.autocorrelation(steps)[1];
+                    assert!(neighbour > 0.9, "{noise:?}, {steps} steps: {neighbour}");
+                }
+            }
         }
     }
 }
