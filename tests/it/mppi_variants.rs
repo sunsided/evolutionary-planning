@@ -2,7 +2,7 @@
 
 use evolutionary_planning::SplitMix64;
 use evolutionary_planning::mppi::{
-    Annealing, Config, Curvature, Guide, Mppi, Noise, optimal_covariance,
+    Annealing, Config, Curvature, Guide, Mppi, Noise, Plan, Points, optimal_covariance,
 };
 
 /// The seeds of every comparison.
@@ -208,4 +208,90 @@ fn guide_picks_one_side_of_an_obstacle() {
             "{guided} vs {plain} with {particles} particles"
         );
     }
+}
+
+/// One step of a pendulum whose motor is too weak to lift it without swinging; the angle is
+/// measured from the top. Returns the next state and its cost.
+fn swing((angle, speed): (f64, f64), torque: f64) -> ((f64, f64), f64) {
+    let torque = torque.clamp(-1.0, 1.0);
+    let speed = speed + 0.1 * (2.0 * angle.sin() + torque - 0.05 * speed);
+    let angle = angle + 0.1 * speed;
+    let cost = 1.0 - angle.cos() + 0.05 * speed * speed + 0.001 * torque * torque;
+
+    ((angle, speed), cost)
+}
+
+/// The closed-loop cost of swinging the pendulum up from rest at the bottom, executing
+/// `choose`'s pick of every plan, with `samples` per update and a controller changed by
+/// `variant`; the mean over the seeds.
+fn swing_up(samples: usize, choose: impl Fn(&Plan) -> f64, variant: impl Fn(&mut Mppi)) -> f64 {
+    let total: f64 = SEEDS
+        .map(|seed| {
+            let mut controller = Mppi::new(Config {
+                steps: 20,
+                sigma: vec![1.0],
+                samples,
+                lambda: 0.1,
+                persistence: 1.0,
+                bounds: Some(vec![(-1.0, 1.0)]),
+                ..Config::default()
+            });
+            variant(&mut controller);
+            let mut rng = SplitMix64::new(seed.into());
+            let mut state = (core::f64::consts::PI, 0.0);
+            let mut total = 0.0;
+            for _ in 0..80 {
+                let mut rollout = |plan: &Vec<f64>| {
+                    let (mut at, mut sum, mut last) = (state, 0.0, 0.0);
+                    for &torque in plan {
+                        (at, last) = swing(at, torque);
+                        sum += last;
+                    }
+
+                    // The horizon is shorter than the manoeuvre: the end has to count for more.
+                    sum + 5.0 * last
+                };
+                let plan = controller.replan(&mut rollout, &mut rng);
+                let (next, cost) = swing(state, choose(&plan));
+                state = next;
+                total += cost;
+            }
+
+            total
+        })
+        .sum();
+
+    total / f64::from(SEEDS.end)
+}
+
+/// With 24 rollouts per period, the combination of dsMPPI swings a pendulum up cheaper than plain
+/// MPPI. Smooth noise alone accounts for nearly all of it.
+#[test]
+fn deterministic_samples_swing_up_from_few_rollouts() {
+    let noise = Noise::Colored { exponent: 1.0 };
+    let plain = swing_up(24, |plan| plan.first()[0], |_| {});
+    let smooth = swing_up(
+        24,
+        |plan| plan.first()[0],
+        |controller| controller.set_noise(noise),
+    );
+    let deterministic = swing_up(
+        8,
+        |plan| plan.best[0],
+        |controller| {
+            controller.set_annealing(Annealing {
+                stages: 3,
+                stage_decay: f64::INFINITY,
+                horizon_decay: f64::INFINITY,
+            });
+            controller.set_noise(noise);
+            controller.set_points(Points::Fixed);
+            controller.set_elites(3);
+            controller.set_weight_range(Some((2.0, 5.0)));
+            controller.set_variance_momentum(Some(0.5));
+        },
+    );
+
+    assert!(smooth < 0.85 * plain, "{smooth} vs {plain}");
+    assert!(deterministic < 0.85 * plain, "{deterministic} vs {plain}");
 }

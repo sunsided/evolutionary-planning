@@ -2,12 +2,9 @@
 
 use alloc::vec::Vec;
 
-use rand_core::Rng;
-
 use super::sampler::Sampler;
 use super::{dot, real};
 use crate::cmaes::eigen;
-use crate::standard_normal;
 
 /// The largest distance of the mean from the plan, as a root mean square over the dimensions in
 /// deviations of the sampler. Where a model has hardly any curvature its solution is arbitrarily
@@ -77,24 +74,16 @@ impl Proposal {
         }
     }
 
-    /// Draws a perturbation into `sample` and returns its importance correction as a cost: that
+    /// Replaces the standard normal noise in `sample` by a perturbation and returns its importance correction as a cost: that
     /// of the sampler's density over this one, and the implicit control cost.
-    pub(super) fn sample<R: Rng + ?Sized>(
-        &self,
-        sampler: &Sampler,
-        sample: &mut [f64],
-        rng: &mut R,
-    ) -> f64 {
-        let mut surprise = 0.0;
+    pub(super) fn transform(&self, sampler: &Sampler, sample: &mut [f64]) -> f64 {
+        let surprise = dot(sample, sample);
         let along: Vec<f64> = self
             .mean
             .iter()
             .zip(&self.curvatures)
-            .map(|(mean, h)| {
-                let z = standard_normal(rng);
-                surprise += z * z;
-                mean + z / libm::sqrt(1.0 + h / self.lambda)
-            })
+            .zip(&*sample)
+            .map(|((mean, h), z)| mean + z / libm::sqrt(1.0 + h / self.lambda))
             .collect();
         for (value, row) in sample.iter_mut().zip(self.basis.chunks(along.len())) {
             *value = dot(row, &along);

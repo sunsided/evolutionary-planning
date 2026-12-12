@@ -609,3 +609,105 @@ fn estimated_models_count_their_rollouts() {
         assert_eq!(evaluations, 3 * 2 * (40 + 2 * 30));
     }
 }
+
+/// The best sequences of an update are evaluated again in the next one, moved forward with the
+/// plan, and the plan stands in for them at first.
+#[test]
+fn elites_are_sampled_again() {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        samples: 10,
+        ..Config::default()
+    });
+    mppi.set_elites(2);
+    let mut rng = SplitMix64::new(19);
+    let candidates = mppi.ask(&mut rng).to_vec();
+    assert_eq!(candidates[..2], [[0.0; 2], [0.0; 2]]);
+
+    let mut costs = [5.0; 10];
+    (costs[7], costs[4]) = (1.0, 2.0);
+    let plan = mppi.tell(&costs);
+    assert_eq!((&plan.best, plan.min_cost), (&candidates[7], 1.0));
+    mppi.advance();
+    let next = mppi.ask(&mut rng);
+    assert_eq!(next[0], [candidates[7][1]; 2]);
+    assert_eq!(next[1], [candidates[4][1]; 2]);
+}
+
+/// `replan` returns the cheapest sequence of all stages together with its cost.
+#[test]
+fn best_is_the_cheapest_evaluated_sequence() {
+    let mut mppi = Mppi::new(Config {
+        steps: 3,
+        samples: 8,
+        ..Config::default()
+    });
+    mppi.set_annealing(Annealing::default());
+    mppi.set_guide(Some(Guide {
+        samples: 4,
+        ..Guide::default()
+    }));
+    let mut rng = SplitMix64::new(20);
+    for _ in 0..5 {
+        let mut cheapest = f64::INFINITY;
+        let plan = mppi.replan(
+            &mut |u: &Vec<f64>| {
+                let cost = quadratic(1.0)(u);
+                cheapest = cheapest.min(cost);
+                cost
+            },
+            &mut rng,
+        );
+        // Guide samples steer the particle only; the points on its way are candidates.
+        assert!(plan.min_cost >= cheapest);
+        assert!((quadratic(1.0)(&plan.best) - plan.min_cost).abs() < 1e-12);
+    }
+}
+
+/// The temperature settles where the weights sum to the requested range.
+#[test]
+fn temperature_adapts_to_the_weights() {
+    for start in [1e-4, 1e4] {
+        let mut mppi = Mppi::new(Config {
+            lambda: start,
+            persistence: 1.0,
+            ..Config::default()
+        });
+        mppi.set_weight_range(Some((5.0, 10.0)));
+        let mut rng = SplitMix64::new(21);
+        let mut effective = 0.0;
+        for _ in 0..200 {
+            effective = mppi.replan(&mut quadratic(1.0), &mut rng).effective_samples;
+        }
+        let lambda = mppi.config().lambda;
+        assert!((0.01..10.0).contains(&lambda), "{lambda}");
+        assert!((3.0..40.0).contains(&effective), "{effective}");
+    }
+}
+
+/// The variance update by hand for two samples, the restart with every period, and its floor.
+#[test]
+fn variances_adapt_within_a_period() {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        samples: 2,
+        persistence: 1.0,
+        exploration: 0.0,
+        ..Config::default()
+    });
+    mppi.set_variance_momentum(Some(0.25));
+    let samples = mppi.ask(&mut SplitMix64::new(22)).to_vec();
+    mppi.tell(&[1.0, 1.0]);
+    let expected = [0, 1].map(|i| {
+        let half = 0.5 * (samples[0][i] - samples[1][i]);
+        libm::sqrt(0.25 * 0.25 + 0.75 * half * half)
+    });
+    assert_close(&mppi.sampler.deviations, &expected, 1e-12);
+
+    mppi.advance();
+    assert_eq!(mppi.sampler.deviations, [0.5; 2]);
+    mppi.set_variance_momentum(Some(0.0));
+    mppi.ask(&mut SplitMix64::new(23));
+    mppi.tell(&[1.0, f64::INFINITY]);
+    assert_eq!(mppi.sampler.deviations, [0.5e-3; 2]);
+}
