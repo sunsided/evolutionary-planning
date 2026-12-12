@@ -67,6 +67,12 @@ use crate::operators::real::Bounds;
 use crate::trajectory::shift_controls;
 use crate::{Objective, sanitize, standard_normal};
 
+use self::matrix::Lower;
+use self::sampler::Sampler;
+
+pub(crate) mod matrix;
+mod sampler;
+
 /// Parameters of an [`Mppi`] controller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -210,9 +216,15 @@ pub struct Mppi {
     bounds: Option<Bounds>,
     /// The current plan and centre of the sampling distribution, always inside the bounds.
     nominal: Vec<f64>,
+    /// The sequence that control effort is measured from, instead of a fraction of the plan.
+    reference: Option<Vec<f64>>,
+    /// The distribution of the perturbations.
+    sampler: Sampler,
     /// The sampled sequences before clamping: the importance weights and the average are defined
     /// on these.
     samples: Vec<Vec<f64>>,
+    /// The importance correction of every sample, as a cost to add to its rollout cost.
+    corrections: Vec<f64>,
     /// The sampled sequences inside the bounds: what the caller evaluates.
     candidates: Vec<Vec<f64>>,
     /// The last executed controls, oldest first, at most [`Config::smoothing`] steps: the past
@@ -238,9 +250,12 @@ impl Mppi {
         let n = config.steps * config.sigma.len();
         let empty = alloc::vec![alloc::vec![0.0; n]; config.samples];
         let mut mppi = Self {
+            sampler: Sampler::independent(&config.sigma, config.steps),
+            corrections: alloc::vec![0.0; config.samples],
             config,
             bounds,
             nominal: alloc::vec![0.0; n],
+            reference: None,
             samples: empty.clone(),
             candidates: empty,
             executed: Vec::new(),
@@ -250,6 +265,97 @@ impl Mppi {
         mppi.reset();
 
         mppi
+    }
+
+    /// Correlates the noise between the controls of one step by the row-major `controls ×
+    /// controls` matrix `correlation`; [`Config::sigma`] stays the deviation of each control.
+    /// The implicit control cost uses the same correlation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `correlation` is not a symmetric, positive definite matrix of that size with a
+    /// unit diagonal.
+    pub fn set_control_correlation(&mut self, correlation: &[f64]) {
+        let n = self.config.sigma.len();
+        assert_square_symmetric(correlation, n);
+        assert!(
+            (0..n).all(|i| (correlation[i * n + i] - 1.0).abs() < 1e-9),
+            "a correlation matrix has a unit diagonal"
+        );
+        self.sampler.controls =
+            Some(Lower::cholesky(correlation, n).expect("correlation must be positive definite"));
+        self.asked = false;
+    }
+
+    /// Changes [`Config::sigma`], keeping the plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `sigma` does not hold one finite, positive value per control.
+    pub fn set_sigma(&mut self, sigma: Vec<f64>) {
+        assert_eq!(sigma.len(), self.config.sigma.len(), "one per control");
+        self.config.sigma = sigma;
+        self.config.validate();
+        self.sampler.deviations = self.config.sigma.repeat(self.config.steps);
+        self.asked = false;
+    }
+
+    /// Changes [`Config::lambda`], keeping the plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `lambda` is finite and positive.
+    pub fn set_lambda(&mut self, lambda: f64) {
+        self.config.lambda = lambda;
+        self.config.validate();
+        self.asked = false;
+    }
+
+    /// Samples with the row-major covariance `covariance` over the whole plan (`steps ×
+    /// controls` rows), until it is replaced or [`Mppi::clear_covariance`] is called. It
+    /// overrides every other setting of the noise except the annealing schedule.
+    ///
+    /// Only the sampling changes: control effort is still priced by [`Config::sigma`]. For a
+    /// quadratic cost, repeated updates therefore settle on the same plan whatever the
+    /// covariance; for other costs the covariance also decides how far the cost is smoothed. The
+    /// covariance does not move with the plan; set a new one after [`Mppi::advance`] if it
+    /// depends on the plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `covariance` is not a symmetric, positive definite matrix of that size.
+    pub fn set_covariance(&mut self, covariance: &[f64]) {
+        let n = self.nominal.len();
+        assert_square_symmetric(covariance, n);
+        self.sampler.full =
+            Some(Lower::cholesky(covariance, n).expect("covariance must be positive definite"));
+        self.asked = false;
+    }
+
+    /// Returns to the noise described by the configuration.
+    pub fn clear_covariance(&mut self) {
+        self.sampler.full = None;
+        self.asked = false;
+    }
+
+    /// Measures control effort from `reference` (`steps × controls` values) instead of the
+    /// fraction [`Config::persistence`] of the plan, for example to stay close to the controls of
+    /// a motion planner. It moves forward with the plan and lasts until [`Mppi::reset`] or
+    /// [`Mppi::clear_reference`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `reference` does not hold `steps × controls` finite values.
+    pub fn set_reference(&mut self, reference: Vec<f64>) {
+        self.assert_plan(&reference);
+        self.reference = Some(reference);
+        self.asked = false;
+    }
+
+    /// Measures control effort from the fraction [`Config::persistence`] of the plan again.
+    pub fn clear_reference(&mut self) {
+        self.reference = None;
+        self.asked = false;
     }
 
     /// The parameters.
@@ -272,15 +378,7 @@ impl Mppi {
     ///
     /// Panics if `controls` does not hold `steps × controls` finite values.
     pub fn set_nominal(&mut self, controls: Vec<f64>) {
-        assert_eq!(
-            controls.len(),
-            self.nominal.len(),
-            "a plan has steps × controls values"
-        );
-        assert!(
-            controls.iter().all(|u| u.is_finite()),
-            "controls must be finite"
-        );
+        self.assert_plan(&controls);
         self.nominal = controls;
         self.clamp_nominal();
         self.asked = false;
@@ -291,6 +389,7 @@ impl Mppi {
     pub fn reset(&mut self) {
         self.set_nominal(alloc::vec![0.0; self.nominal.len()]);
         self.executed.clear();
+        self.reference = None;
     }
 
     /// Moves the plan on by one control period, after its first control was executed: every
@@ -309,6 +408,10 @@ impl Mppi {
         self.executed.drain(..excess);
 
         self.nominal = shift_controls(&self.nominal, per_step);
+        self.reference = self
+            .reference
+            .as_ref()
+            .map(|reference| shift_controls(reference, per_step));
         self.asked = false;
         self.stale = false;
     }
@@ -317,27 +420,33 @@ impl Mppi {
     /// are independent, so their costs can be computed in any order or in parallel.
     pub fn ask<R: Rng + ?Sized>(&mut self, rng: &mut R) -> &[Vec<f64>] {
         let around_plan = self.config.plan_samples();
-        let per_step = self.config.sigma.len();
-        for (k, (sample, candidate)) in self
-            .samples
-            .iter_mut()
-            .zip(&mut self.candidates)
-            .enumerate()
-        {
-            for (i, v) in sample.iter_mut().enumerate() {
-                let mean = if k < around_plan {
-                    self.nominal[i]
-                } else {
-                    0.0
-                };
-                *v = mean + self.config.sigma[i % per_step] * standard_normal(rng);
+        let effort = self.effort_gradient(&self.nominal);
+        // The plan in the coordinates of the noise: `û = L y`.
+        let whitened = (around_plan < self.config.samples).then(|| {
+            let mut plan = self.nominal.clone();
+            self.sampler.whiten(&mut plan);
+            plan
+        });
+
+        for k in 0..self.config.samples {
+            let sample = &mut self.samples[k];
+            for z in sample.iter_mut() {
+                *z = standard_normal(rng);
             }
 
-            candidate.copy_from_slice(sample);
-            if let Some(bounds) = &self.bounds {
-                bounds.clamp(candidate);
+            let exploring = whitened.as_ref().filter(|_| k >= around_plan);
+            let mut correction = exploring.map_or(0.0, |plan| {
+                self.config.lambda * (0.5 * dot(plan, plan) - dot(plan, sample))
+            });
+
+            self.sampler.color(sample);
+            if exploring.is_none() {
+                add(sample, &self.nominal);
             }
+            correction += dot(&effort, sample);
+            self.corrections[k] = correction;
         }
+        self.clamp_candidates();
         self.asked = true;
 
         &self.candidates
@@ -399,58 +508,75 @@ impl Mppi {
     }
 
     /// The normalised importance weights of the samples, or `None` if every cost is `+∞`.
-    /// Subtracting the minimum first keeps the exponentials in range.
     fn weights(&self, costs: &[f64]) -> Option<Vec<f64>> {
-        let around_plan = self.config.plan_samples();
         let totals: Vec<f64> = costs
             .iter()
-            .zip(&self.samples)
-            .enumerate()
-            .map(|(k, (cost, sample))| cost + self.importance_cost(sample, k < around_plan))
+            .zip(&self.corrections)
+            .map(|(cost, correction)| cost + correction)
             .collect();
-        let min = totals.iter().copied().fold(f64::INFINITY, f64::min);
-        if min == f64::INFINITY {
-            return None;
-        }
 
-        // The minimum itself is special-cased so that a cost of -∞ does not produce a NaN.
-        let mut weights: Vec<f64> = totals
-            .iter()
-            .map(|&total| {
-                if total <= min {
-                    1.0
-                } else {
-                    libm::exp(-(total - min) / self.config.lambda)
-                }
-            })
-            .collect();
-        let sum: f64 = weights.iter().sum();
-        for weight in &mut weights {
-            *weight /= sum;
-        }
-
-        Some(weights)
+        softmin(&totals, self.config.lambda).map(|(weights, _)| weights)
     }
 
-    /// The correction, as a cost, for sampling around `û` (the plan or zero) instead of the base
-    /// controls `ũ = α · plan`: `λ ((û - ũ)ᵀ Σ⁻¹ v - ½ ûᵀ Σ⁻¹ û)`, the negative log density
-    /// ratio of the two Gaussians times `λ`, up to a constant shared by all samples.
-    fn importance_cost(&self, sample: &[f64], around_plan: bool) -> f64 {
-        let per_step = self.config.sigma.len();
-        let sum: f64 = sample
-            .iter()
-            .zip(&self.nominal)
-            .enumerate()
-            .map(|(i, (v, plan))| {
-                let sigma = self.config.sigma[i % per_step];
-                let mean = if around_plan { *plan } else { 0.0 };
-                let base = self.config.persistence * plan;
+    /// The gradient `λ Σ⁻¹ (center - ũ)` at `center` of the implicit control cost
+    /// `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)`, where `ũ` is the reference or a fraction of the plan and `Σ`
+    /// is the covariance given by the configuration, whatever the sampler uses.
+    ///
+    /// Weighting the samples by `exp(-gradient · v / λ)` is the exact importance weight when
+    /// sampling with `Σ`. For any other covariance it is the gradient step that keeps the fixed
+    /// point of the updates when the cost is quadratic.
+    fn effort_gradient(&self, center: &[f64]) -> Vec<f64> {
+        let sigma = &self.config.sigma;
+        let per_step = sigma.len();
+        let base = |i: usize| {
+            self.reference.as_ref().map_or_else(
+                || self.config.persistence * self.nominal[i],
+                |reference| reference[i],
+            )
+        };
+        let mut gradient: Vec<f64> = (0..center.len())
+            .map(|i| (center[i] - base(i)) / sigma[i % per_step])
+            .collect();
 
-                ((mean - base) * v - 0.5 * mean * mean) / (sigma * sigma)
-            })
-            .sum();
+        if let Some(controls) = &self.sampler.controls {
+            for step in 0..self.config.steps {
+                controls.solve(&mut gradient, step * per_step, 1);
+                controls.solve_transposed(&mut gradient, step * per_step, 1);
+            }
+        }
 
-        self.config.lambda * sum
+        for (i, g) in gradient.iter_mut().enumerate() {
+            *g *= self.config.lambda / sigma[i % per_step];
+        }
+
+        gradient
+    }
+
+    /// Derives the candidates from the samples by clamping them into the bounds.
+    fn clamp_candidates(&mut self) {
+        for (candidate, sample) in self.candidates.iter_mut().zip(&self.samples) {
+            candidate.copy_from_slice(sample);
+            if let Some(bounds) = &self.bounds {
+                bounds.clamp(candidate);
+            }
+        }
+    }
+
+    /// Checks that `plan` has the shape of a plan.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `plan` does not hold `steps × controls` finite values.
+    fn assert_plan(&self, plan: &[f64]) {
+        assert_eq!(
+            plan.len(),
+            self.nominal.len(),
+            "a plan has steps × controls values"
+        );
+        assert!(
+            plan.iter().all(|u| u.is_finite()),
+            "controls must be finite"
+        );
     }
 
     /// The weighted average of the samples.
@@ -512,6 +638,62 @@ impl Mppi {
             bounds.clamp(&mut self.nominal);
         }
     }
+}
+
+/// The weights `exp(-cost / λ)`, normalised, and their sum before that relative to the cheapest
+/// one (between `1` and the number of costs); `None` if every cost is `+∞`. Subtracting the
+/// minimum first keeps the exponentials in range.
+fn softmin(costs: &[f64], lambda: f64) -> Option<(Vec<f64>, f64)> {
+    let min = costs.iter().copied().fold(f64::INFINITY, f64::min);
+    if min == f64::INFINITY {
+        return None;
+    }
+
+    // The minimum itself is special-cased so that a cost of -∞ does not produce a NaN.
+    let mut weights: Vec<f64> = costs
+        .iter()
+        .map(|&cost| {
+            if cost <= min {
+                1.0
+            } else {
+                libm::exp(-(cost - min) / lambda)
+            }
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    for weight in &mut weights {
+        *weight /= sum;
+    }
+
+    Some((weights, sum))
+}
+
+/// The scalar product of two vectors of equal length.
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Adds `b` to `a`.
+fn add(a: &mut [f64], b: &[f64]) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
+    }
+}
+
+/// Checks the shape of a covariance or correlation matrix.
+///
+/// # Panics
+///
+/// Panics if `matrix` is not a symmetric row-major `n × n` matrix.
+fn assert_square_symmetric(matrix: &[f64], n: usize) {
+    assert_eq!(matrix.len(), n * n, "matrix of the wrong size");
+    let symmetric = (0..n).all(|i| {
+        (0..i).all(|j| {
+            let (a, b) = (matrix[i * n + j], matrix[j * n + i]);
+            (a - b).abs() <= 1e-9 * (a.abs() + b.abs())
+        })
+    });
+    assert!(symmetric, "the matrix must be symmetric");
 }
 
 /// The `2m + 1` weights of the quadratic Savitzky-Golay smoothing filter of half-width `m >= 1`:

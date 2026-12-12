@@ -283,3 +283,143 @@ fn closed_loop_follows_a_moving_target() {
     let (raw, smooth) = (chatter(&raw), chatter(&smooth));
     assert!(smooth < 0.8 * raw, "{smooth} vs {raw}");
 }
+
+/// The mean plan over updates 40 to 60 under [`quadratic`] with target 1, which averages the
+/// sampling noise out of the fixed point.
+fn settled(mut mppi: Mppi, seed: u64) -> Vec<f64> {
+    let mut rng = SplitMix64::new(seed);
+    let mut mean = alloc::vec![0.0; mppi.nominal().len()];
+    for update in 0..60 {
+        let costs: Vec<f64> = mppi.ask(&mut rng).iter().map(quadratic(1.0)).collect();
+        let plan = mppi.tell(&costs);
+        if update >= 40 {
+            add(&mut mean, &plan.controls);
+        }
+    }
+
+    mean.iter().map(|m| m / 20.0).collect()
+}
+
+/// The fixed point of repeated updates is the optimum `σ² / (λ + σ²)` of the cost plus the
+/// implicit control cost whatever covariance is sampled, with and without exploring samples.
+#[test]
+fn sampling_covariance_does_not_move_the_optimum() {
+    for exploration in [0.0, 0.3] {
+        let mut mppi = Mppi::new(Config {
+            steps: 2,
+            sigma: alloc::vec![0.5, 0.8],
+            samples: 20_000,
+            lambda: 0.5,
+            exploration,
+            ..Config::default()
+        });
+        // Correlated, and much narrower than `sigma` in the last value.
+        mppi.set_covariance(&[
+            0.30, 0.10, 0.05, 0.0, //
+            0.10, 0.50, 0.00, 0.0, //
+            0.05, 0.00, 0.20, 0.0, //
+            0.00, 0.00, 0.00, 0.1,
+        ]);
+
+        let optimum = [0.25 / 0.75, 0.64 / 1.14].repeat(2);
+        assert_close(&settled(mppi, 12), &optimum, 0.015);
+    }
+}
+
+/// Every factor of the sampler at once: `whiten` undoes `color`, and the noise has the
+/// covariance that the factors describe.
+#[test]
+fn sampler_factors_compose() {
+    let mut sampler = Sampler::independent(&[0.5, 2.0], 2);
+    sampler.time = Lower::cholesky(&[1.0, 0.8, 0.8, 1.0], 2);
+    sampler.controls = Lower::cholesky(&[1.0, 0.5, 0.5, 1.0], 2);
+    sampler.scales = alloc::vec![0.1, 1.0];
+    let noise = [0.3, -1.0, 0.7, 2.0];
+    let mut round_trip = noise;
+    sampler.color(&mut round_trip);
+    sampler.whiten(&mut round_trip);
+    assert_close(&round_trip, &noise, 1e-12);
+
+    // The images of the unit vectors are the columns of `L`.
+    let columns: Vec<[f64; 4]> = (0..4)
+        .map(|i| {
+            let mut column = [0.0; 4];
+            column[i] = 1.0;
+            sampler.color(&mut column);
+            column
+        })
+        .collect();
+    let covariance = |i: usize, j: usize| columns.iter().map(|c| c[i] * c[j]).sum::<f64>();
+    let actual = [(0, 0), (1, 1), (0, 1), (0, 2), (0, 3)].map(|(i, j)| covariance(i, j));
+    // Variance, variance, across controls, across time, across both; the first step is scaled.
+    assert_close(&actual, &[0.0025, 0.04, 0.005, 0.02, 0.04], 1e-12);
+}
+
+/// The plans of release 0.1.2 for the same seed: the options added since leave the default
+/// controller alone.
+#[test]
+fn default_plans_are_stable() {
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        sigma: alloc::vec![0.5, 0.8],
+        samples: 16,
+        persistence: 0.5,
+        exploration: 0.3,
+        ..Config::default()
+    });
+    let mut rng = SplitMix64::new(7);
+    mppi.replan(&mut quadratic(0.9), &mut rng);
+    let plan = mppi.replan(&mut quadratic(0.9), &mut rng);
+
+    assert_close(
+        &plan.controls,
+        &[
+            0.229_173_397_431_339_16,
+            0.603_107_216_121_596_3,
+            0.090_674_554_846_249_6,
+            0.421_887_927_263_895_5,
+        ],
+        1e-12,
+    );
+}
+
+/// Effort is measured from the reference: without any cost the plan moves onto it, with or
+/// without exploring samples, and a correlation between controls keeps the closed form.
+#[test]
+fn reference_and_control_correlation() {
+    let config = Config {
+        steps: 2,
+        sigma: alloc::vec![0.5, 0.5],
+        samples: 100_000,
+        lambda: 0.5,
+        exploration: 0.2,
+        ..Config::default()
+    };
+    let reference = alloc::vec![0.3, -0.2, 0.1, 0.2];
+    let mut mppi = Mppi::new(config.clone());
+    mppi.set_control_correlation(&[1.0, 0.6, 0.6, 1.0]);
+    mppi.set_nominal(alloc::vec![0.1; 4]);
+    mppi.set_reference(reference.clone());
+    let plan = mppi.replan(&mut |_: &Vec<f64>| 0.0, &mut SplitMix64::new(13));
+    assert_close(&plan.controls, &reference, 0.01);
+
+    // Equal targets lie in the direction (1, 1), whose variance is σ² (1 + ρ) = 0.4.
+    let mut mppi = Mppi::new(config);
+    mppi.set_control_correlation(&[1.0, 0.6, 0.6, 1.0]);
+    let plan = mppi.replan(&mut quadratic(1.0), &mut SplitMix64::new(14));
+    assert_close(&plan.controls, &[0.4 / 0.9; 4], 0.015);
+}
+
+/// The reference moves with the plan, and a reset forgets it.
+#[test]
+fn reference_moves_with_the_plan() {
+    let mut mppi = Mppi::new(Config {
+        steps: 3,
+        ..Config::default()
+    });
+    mppi.set_reference(alloc::vec![1.0, 2.0, 3.0]);
+    mppi.advance();
+    assert_eq!(mppi.reference, Some(alloc::vec![2.0, 3.0, 3.0]));
+    mppi.reset();
+    assert_eq!(mppi.reference, None);
+}
