@@ -331,12 +331,35 @@ fn sampling_covariance_does_not_move_the_optimum() {
     }
 }
 
+/// Noise that is correlated over time makes effort cheaper by its gain `κ`, which moves the fixed
+/// point to `κσ² / (λ + κσ²)`.
+#[test]
+fn smooth_noise_makes_effort_cheaper() {
+    let noise = Noise::LowPass {
+        cutoff: 0.2,
+        order: 2,
+    };
+    let gain = noise.factor(2).expect("correlated").gain();
+    assert!(gain > 1.5, "{gain}");
+
+    let mut mppi = Mppi::new(Config {
+        steps: 2,
+        samples: 20_000,
+        lambda: 0.5,
+        ..Config::default()
+    });
+    mppi.set_noise(noise);
+
+    let variance = 0.25 * gain;
+    assert_close(&settled(mppi, 13), &[variance / (0.5 + variance); 2], 0.015);
+}
+
 /// Every factor of the sampler at once: `whiten` undoes `color`, and the noise has the
 /// covariance that the factors describe.
 #[test]
 fn sampler_factors_compose() {
     let mut sampler = Sampler::independent(&[0.5, 2.0], 2);
-    sampler.time = Lower::cholesky(&[1.0, 0.8, 0.8, 1.0], 2);
+    sampler.correlate_time(Lower::cholesky(&[1.0, 0.8, 0.8, 1.0], 2));
     sampler.controls = Lower::cholesky(&[1.0, 0.5, 0.5, 1.0], 2);
     sampler.scales = alloc::vec![0.1, 1.0];
     let noise = [0.3, -1.0, 0.7, 2.0];
@@ -429,13 +452,15 @@ fn reference_moves_with_the_plan() {
     assert_eq!(mppi.reference, None);
 }
 
-/// Smooth noise reduces the chattering without costing anything in closed loop.
+/// Smooth noise reduces the chattering without costing anything in closed loop. Effort has no price
+/// here, since it would be a higher one for white noise.
 #[test]
 fn smooth_noise_reduces_chattering() {
     let run = |noise: Noise| {
         let mut mppi = Mppi::new(Config {
             sigma: alloc::vec![1.0],
             lambda: 0.05,
+            persistence: 1.0,
             ..Config::default()
         });
         mppi.set_noise(noise);
@@ -738,4 +763,104 @@ fn temperature_stays_usable() {
     }
     assert!((mppi.config().lambda - 1.0).abs() < 1e-12);
     assert!(mppi.replan(&mut quadratic(1.0), &mut rng).effective_samples > 0.0);
+}
+
+/// Runs 60 periods at the default persistence with a cost that wants every control to be `2`, far
+/// from the free control `0`, and returns the averages of the effective sample size and the first
+/// control over the second half, and the last temperature.
+fn far_from_zero_effort(noise: Noise, weight_range: Option<(f64, f64)>) -> [f64; 3] {
+    let mut mppi = Mppi::new(Config::default());
+    mppi.set_noise(noise);
+    mppi.set_weight_range(weight_range);
+    let mut rng = SplitMix64::new(25);
+    let (mut effective, mut first) = (0.0, 0.0);
+    for period in 0..60 {
+        let plan = mppi.replan(&mut quadratic(2.0), &mut rng);
+        if period >= 30 {
+            effective += plan.effective_samples / 30.0;
+            first += plan.first()[0] / 30.0;
+        }
+    }
+
+    [effective, first, mppi.config().lambda]
+}
+
+/// Effort does not take the weight away from all but a few samples when the noise is correlated
+/// over time, with a fixed and with an adapted temperature, and smooth plans cost less than at the
+/// price of white noise.
+#[test]
+fn correlated_noise_keeps_its_samples_under_effort() {
+    let [_, white, _] = far_from_zero_effort(Noise::White, None);
+    for noise in [
+        Noise::LowPass {
+            cutoff: 0.2,
+            order: 2,
+        },
+        Noise::Colored { exponent: 2.0 },
+    ] {
+        for range in [None, Some((10.0, 30.0))] {
+            let [effective, first, lambda] = far_from_zero_effort(noise, range);
+            assert!(effective > 20.0, "{noise:?}, {range:?}: {effective}");
+            assert!((0.1..10.0).contains(&lambda), "{noise:?}: {lambda}");
+            assert!(white < first && first < 2.0, "{noise:?}: {first}");
+        }
+    }
+}
+
+/// A temperature far too low recovers although effort has a price: at first the plan follows the
+/// cheapest sample, so far from the base controls that effort alone would leave one sample.
+#[test]
+fn temperature_recovers_under_effort() {
+    for target in [2.0, 10.0] {
+        let mut mppi = Mppi::new(Config {
+            lambda: 1e-3,
+            ..Config::default()
+        });
+        mppi.set_weight_range(Some((10.0, 30.0)));
+        let mut rng = SplitMix64::new(27);
+        let mut effective = 0.0;
+        for _ in 0..200 {
+            effective = mppi
+                .replan(&mut quadratic(target), &mut rng)
+                .effective_samples;
+        }
+        assert!(effective > 10.0, "{effective}");
+        assert!(mppi.config().lambda < 100.0, "{}", mppi.config().lambda);
+    }
+}
+
+/// The temperature does not grow when effort alone leaves too few samples, since its price would
+/// grow as well. A poor model is no such reason.
+#[test]
+fn temperature_does_not_chase_effort() {
+    let mut mppi = Mppi::new(Config::default());
+    mppi.set_weight_range(Some((10.0, 30.0)));
+    let mut rng = SplitMix64::new(26);
+    for _ in 0..50 {
+        mppi.set_nominal(alloc::vec![50.0; 20]);
+        mppi.ask(&mut rng);
+        mppi.tell(&[0.0; 256]);
+    }
+    assert!(mppi.config().lambda <= 1.0, "{}", mppi.config().lambda);
+
+    let mut mppi = Mppi::new(Config {
+        lambda: 1e-3,
+        persistence: 1.0,
+        ..Config::default()
+    });
+    mppi.set_weight_range(Some((10.0, 30.0)));
+    let model = Model {
+        center: alloc::vec![0.0; 20],
+        gradient: alloc::vec![5.0; 20],
+        hessian: (0..400)
+            .map(|at| f64::from(u8::from(at % 21 == 0)))
+            .collect(),
+    };
+    let costs: Vec<f64> = mppi
+        .ask_with_model(&model, &mut rng)
+        .iter()
+        .map(quadratic(1.0))
+        .collect();
+    mppi.tell(&costs);
+    assert!(mppi.config().lambda > 1e-3);
 }

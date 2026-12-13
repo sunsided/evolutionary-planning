@@ -124,7 +124,8 @@ pub struct Config {
     /// samples, large values average over many; tune it with [`Plan::effective_samples`].
     ///
     /// It also prices control effort: the method implicitly adds `λ/2 · uᵀΣ⁻¹u` per step to
-    /// the caller's cost, measured from the base controls (see [`Config::persistence`]).
+    /// the caller's cost, measured from the base controls (see [`Config::persistence`]). Noise
+    /// that is correlated over time makes it cheaper ([`Mppi::set_noise`]).
     pub lambda: f64,
     /// Where the implicit control cost is centred, as a fraction `α ∈ [0, 1]` of the current
     /// plan: `0` penalises effort (deviation from zero controls), `1` penalises only changes to
@@ -291,6 +292,9 @@ pub struct Mppi {
     samples: Vec<Vec<f64>>,
     /// The importance correction of every sample, as a cost to add to its rollout cost.
     corrections: Vec<f64>,
+    /// The part of every correction that is proportional to the temperature, so that no
+    /// temperature makes up for it.
+    lasting: Vec<f64>,
     /// The sampled sequences inside the bounds: what the caller evaluates.
     candidates: Vec<Vec<f64>>,
     /// The last executed controls, oldest first, at most [`Config::smoothing`] steps: the past
@@ -318,6 +322,7 @@ impl Mppi {
         let mut mppi = Self {
             sampler: Sampler::independent(&config.sigma, config.steps),
             corrections: alloc::vec![0.0; config.samples],
+            lasting: alloc::vec![0.0; config.samples],
             base_lambda: config.lambda,
             config,
             bounds,
@@ -442,6 +447,7 @@ impl Mppi {
             }
             correction += dot(&effort, sample);
             self.corrections[k] = correction;
+            self.lasting[k] = correction;
         }
         self.insert_elites(&effort);
         self.clamp_candidates();
@@ -479,9 +485,11 @@ impl Mppi {
         );
         fill(&mut self.samples[self.elite_count..], &self.fixed, rng);
         let effort_of_plan = dot(&effort, &self.nominal);
-        for (sample, correction) in self.samples.iter_mut().zip(&mut self.corrections) {
-            *correction = effort_of_plan + proposal.transform(&self.sampler, sample);
+        for (k, sample) in self.samples.iter_mut().enumerate() {
+            self.corrections[k] = effort_of_plan + proposal.transform(&self.sampler, sample);
             add(sample, &self.nominal);
+            // At a high temperature the model does not matter any more.
+            self.lasting[k] = dot(&effort, sample);
         }
         self.insert_elites(&effort);
         self.clamp_candidates();
@@ -551,8 +559,8 @@ impl Mppi {
             self.adapt_deviations(&weights, momentum);
         }
         if let Some(range) = self.weight_range {
-            let finite = costs.iter().filter(|cost| cost.is_finite()).count();
-            self.adapt_lambda(range, sum, finite);
+            let warmer_helps = self.warmer_helps(costs, &totals, range.0);
+            self.adapt_lambda(range, sum, warmer_helps);
         }
         self.smooth();
         self.clamp_nominal();
@@ -560,8 +568,29 @@ impl Mppi {
         1.0 / dot(&weights, &weights)
     }
 
-    /// Moves the temperature by one step if the summed relative weights are outside `(low, high)`.
-    fn adapt_lambda(&mut self, (low, high): (f64, f64), sum: f64, finite: usize) {
+    /// Whether a higher temperature can bring the summed relative weights closer to `low`, given
+    /// the rollout `costs` and their `totals` with the corrections.
+    ///
+    /// It cannot if too few rollouts succeeded, or if the price of effort, which grows with the
+    /// temperature, already decides the weights.
+    fn warmer_helps(&self, costs: &[f64], totals: &[f64], low: f64) -> bool {
+        let (lasting, varying): (Vec<f64>, Vec<f64>) = (0..costs.len())
+            .filter(|&k| costs[k].is_finite())
+            .map(|k| (self.lasting[k], totals[k] - self.lasting[k]))
+            .unzip();
+        if real(lasting.len()) < low {
+            return false;
+        }
+
+        // What the samples approach at ever higher temperatures.
+        let limit = softmin(&lasting, self.config.lambda).map_or(0.0, |(_, sum)| sum);
+
+        limit >= low || variance(&varying) > variance(&lasting)
+    }
+
+    /// Moves the temperature by one step if the summed relative weights are outside `(low, high)`,
+    /// but only up if that helps.
+    fn adapt_lambda(&mut self, (low, high): (f64, f64), sum: f64, warmer_helps: bool) {
         /// How far the temperature may move from the configured one, as a factor. Equal costs
         /// would otherwise shrink it without end.
         const SPAN: f64 = 1e6;
@@ -569,10 +598,9 @@ impl Mppi {
         let lambda = self.config.lambda;
         let wanted = if sum > high {
             0.9 * lambda
-        } else if sum < low && real(finite) >= low {
+        } else if sum < low && warmer_helps {
             1.2 * lambda
         } else {
-            // With fewer successful rollouts than `low`, no temperature reaches the range.
             lambda
         };
         self.config.lambda = wanted.clamp(self.base_lambda / SPAN, self.base_lambda * SPAN);
@@ -612,16 +640,22 @@ impl Mppi {
             let elite = self.elites.get(k).unwrap_or(&self.nominal);
             self.samples[k].copy_from_slice(elite);
             self.corrections[k] = dot(effort, elite);
+            self.lasting[k] = self.corrections[k];
         }
     }
 
     /// The gradient `λ Σ⁻¹ (center - ũ)` at `center` of the implicit control cost
     /// `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)`, where `ũ` is the reference or a fraction of the plan and `Σ`
-    /// is the covariance given by the configuration, whatever the sampler uses.
+    /// is the covariance given by the configuration, whatever the sampler uses, times its
+    /// [gain](Sampler::effort_gain).
     ///
     /// Weighting the samples by `exp(-gradient · v / λ)` is the exact importance weight when
-    /// sampling with `Σ`. For any other covariance it is the gradient step that keeps the fixed
-    /// point of the updates when the cost is quadratic.
+    /// sampling with `Σ`. For any other covariance `S` it is the gradient step that keeps the fixed
+    /// point of the updates when the cost is quadratic. Without a rollout cost that step moves the
+    /// plan by `-S Σ⁻¹ (center - ũ)`. The gain keeps the eigenvalues of `S Σ⁻¹` at `1` or less for
+    /// noise that is correlated over time, so that the step does not overshoot `ũ`. The exact
+    /// weight, with `Σ = S`, leaves far fewer effective samples for low-pass noise, since it is
+    /// steep for the parts of a plan that the noise hardly contains.
     fn effort_gradient(&self, center: &[f64]) -> Vec<f64> {
         let sigma = &self.config.sigma;
         let per_step = sigma.len();
@@ -642,8 +676,9 @@ impl Mppi {
             }
         }
 
+        let price = self.config.lambda / self.sampler.effort_gain();
         for (i, g) in gradient.iter_mut().enumerate() {
-            *g *= self.config.lambda / sigma[i % per_step];
+            *g *= price / sigma[i % per_step];
         }
 
         gradient
@@ -751,6 +786,14 @@ fn softmin(costs: &[f64], lambda: f64) -> Option<(Vec<f64>, f64)> {
     }
 
     Some((weights, sum))
+}
+
+/// The variance of `values`, of which there is at least one.
+fn variance(values: &[f64]) -> f64 {
+    let n = real(values.len());
+    let mean = values.iter().sum::<f64>() / n;
+
+    values.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / n
 }
 
 /// The weighted average of `samples`, of which there is at least one.
