@@ -806,3 +806,61 @@ fn correlated_noise_keeps_its_samples_under_effort() {
         }
     }
 }
+
+/// A temperature far too low recovers although effort has a price: at first the plan follows the
+/// cheapest sample, so far from the base controls that effort alone would leave one sample.
+#[test]
+fn temperature_recovers_under_effort() {
+    for target in [2.0, 10.0] {
+        let mut mppi = Mppi::new(Config {
+            lambda: 1e-3,
+            ..Config::default()
+        });
+        mppi.set_weight_range(Some((10.0, 30.0)));
+        let mut rng = SplitMix64::new(27);
+        let mut effective = 0.0;
+        for _ in 0..200 {
+            effective = mppi
+                .replan(&mut quadratic(target), &mut rng)
+                .effective_samples;
+        }
+        assert!(effective > 10.0, "{effective}");
+        assert!(mppi.config().lambda < 100.0, "{}", mppi.config().lambda);
+    }
+}
+
+/// The temperature does not grow when effort alone leaves too few samples, since its price would
+/// grow as well. A poor model is no such reason.
+#[test]
+fn temperature_does_not_chase_effort() {
+    let mut mppi = Mppi::new(Config::default());
+    mppi.set_weight_range(Some((10.0, 30.0)));
+    let mut rng = SplitMix64::new(26);
+    for _ in 0..50 {
+        mppi.set_nominal(alloc::vec![50.0; 20]);
+        mppi.ask(&mut rng);
+        mppi.tell(&[0.0; 256]);
+    }
+    assert!(mppi.config().lambda <= 1.0, "{}", mppi.config().lambda);
+
+    let mut mppi = Mppi::new(Config {
+        lambda: 1e-3,
+        persistence: 1.0,
+        ..Config::default()
+    });
+    mppi.set_weight_range(Some((10.0, 30.0)));
+    let model = Model {
+        center: alloc::vec![0.0; 20],
+        gradient: alloc::vec![5.0; 20],
+        hessian: (0..400)
+            .map(|at| f64::from(u8::from(at % 21 == 0)))
+            .collect(),
+    };
+    let costs: Vec<f64> = mppi
+        .ask_with_model(&model, &mut rng)
+        .iter()
+        .map(quadratic(1.0))
+        .collect();
+    mppi.tell(&costs);
+    assert!(mppi.config().lambda > 1e-3);
+}

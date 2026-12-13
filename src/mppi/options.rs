@@ -175,8 +175,10 @@ impl Mppi {
     /// [`Config::persistence`](super::Config::persistence) `1` there is none, and only the
     /// averaging adapts.
     ///
-    /// The temperature stays within a factor of a million of the configured one, and does not grow
-    /// when too few rollouts succeed to reach the range.
+    /// The temperature stays within a factor of a million of the configured one. It does not grow
+    /// when that does not help: when too few rollouts succeed to reach the range, or when the price
+    /// of control effort, which grows with the temperature, matters more than the rollout costs and
+    /// leaves too few samples with any weight.
     ///
     /// # Panics
     ///
