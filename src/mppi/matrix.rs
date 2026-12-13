@@ -34,6 +34,19 @@ impl Lower {
         Some(Self { n, entries: l })
     }
 
+    /// An upper bound of the largest eigenvalue of `L Lᵀ`: its largest sum of absolute values in a
+    /// row. `1` for the identity.
+    pub(crate) fn gain(&self) -> f64 {
+        let entry = |i: usize, j: usize| -> f64 {
+            let row = |at: usize| &self.entries[at * self.n..=at * self.n + i.min(j)];
+            row(i).iter().zip(row(j)).map(|(a, b)| a * b).sum()
+        };
+
+        (0..self.n)
+            .map(|i| (0..self.n).map(|j| entry(i, j).abs()).sum())
+            .fold(0.0, f64::max)
+    }
+
     /// Replaces `x` by `L x`, where `x` is the sub-vector of `values` at `offset + k * stride`.
     pub(crate) fn multiply(&self, values: &mut [f64], offset: usize, stride: usize) {
         for i in (0..self.n).rev() {
@@ -88,6 +101,7 @@ mod tests {
     fn factor_multiply_and_solve() {
         let l = Lower::cholesky(&[4.0, 2.0, 2.0, 5.0], 2).expect("positive definite");
         assert_eq!(l.entries, [2.0, 0.0, 1.0, 2.0]);
+        assert!((l.gain() - 7.0).abs() < 1e-12);
 
         let mut x = [9.0, 1.0, 9.0, 3.0];
         l.multiply(&mut x, 1, 2);

@@ -57,14 +57,23 @@ impl Mppi {
         self.asked = false;
     }
 
-    /// Correlates the noise over time. Only the sampling changes: control effort is still priced
-    /// by [`Config::sigma`](super::Config::sigma) at every step on its own.
+    /// Correlates the noise over time.
+    ///
+    /// Correlated noise moves a plan further than independent noise of the same deviation, so it
+    /// also makes control effort cheaper: the variances in its price grow by the largest sum of
+    /// correlations that one step has with all steps, roughly the number of steps over which the
+    /// noise stays the same. At the price of independent noise, every update would pull the plan
+    /// beyond the [base controls](super::Config::persistence), and only a few samples would get
+    /// any weight, whatever the temperature.
+    ///
+    /// Cheaper effort also leaves the plan more freedom to change, which can outweigh the smoother
+    /// noise. Against chattering controls, combine it with a persistence of `1`.
     ///
     /// # Panics
     ///
     /// Panics if a parameter of `noise` is out of its documented range.
     pub fn set_noise(&mut self, noise: Noise) {
-        self.sampler.time = noise.factor(self.config.steps);
+        self.sampler.correlate_time(noise.factor(self.config.steps));
         self.asked = false;
     }
 
@@ -210,6 +219,12 @@ impl Mppi {
     /// settle on the same plan whatever the covariance; for other costs the covariance also
     /// decides how far the cost is smoothed. The covariance does not move with the plan; set a new
     /// one after [`Mppi::advance`] if it depends on the plan.
+    ///
+    /// Use a [`Config::persistence`](super::Config::persistence) near `1` or a
+    /// [reference](Mppi::set_reference) if the covariance has more than about twice the variance
+    /// of `sigma` in some direction, as smooth noise does. The updates would overshoot the base
+    /// controls otherwise, with few effective samples at any temperature. [`Mppi::set_noise`]
+    /// prices effort accordingly, this method does not.
     ///
     /// # Panics
     ///

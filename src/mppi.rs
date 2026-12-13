@@ -124,7 +124,8 @@ pub struct Config {
     /// samples, large values average over many; tune it with [`Plan::effective_samples`].
     ///
     /// It also prices control effort: the method implicitly adds `λ/2 · uᵀΣ⁻¹u` per step to
-    /// the caller's cost, measured from the base controls (see [`Config::persistence`]).
+    /// the caller's cost, measured from the base controls (see [`Config::persistence`]). Noise
+    /// that is correlated over time makes it cheaper ([`Mppi::set_noise`]).
     pub lambda: f64,
     /// Where the implicit control cost is centred, as a fraction `α ∈ [0, 1]` of the current
     /// plan: `0` penalises effort (deviation from zero controls), `1` penalises only changes to
@@ -617,11 +618,16 @@ impl Mppi {
 
     /// The gradient `λ Σ⁻¹ (center - ũ)` at `center` of the implicit control cost
     /// `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)`, where `ũ` is the reference or a fraction of the plan and `Σ`
-    /// is the covariance given by the configuration, whatever the sampler uses.
+    /// is the covariance given by the configuration, whatever the sampler uses, times its
+    /// [gain](Sampler::effort_gain).
     ///
     /// Weighting the samples by `exp(-gradient · v / λ)` is the exact importance weight when
-    /// sampling with `Σ`. For any other covariance it is the gradient step that keeps the fixed
-    /// point of the updates when the cost is quadratic.
+    /// sampling with `Σ`. For any other covariance `S` it is the gradient step that keeps the fixed
+    /// point of the updates when the cost is quadratic. Without a rollout cost that step moves the
+    /// plan by `-S Σ⁻¹ (center - ũ)`. The gain keeps the eigenvalues of `S Σ⁻¹` at `1` or less for
+    /// noise that is correlated over time, so that the step does not overshoot `ũ`. The exact
+    /// weight, with `Σ = S`, leaves far fewer effective samples for low-pass noise, since it is
+    /// steep for the parts of a plan that the noise hardly contains.
     fn effort_gradient(&self, center: &[f64]) -> Vec<f64> {
         let sigma = &self.config.sigma;
         let per_step = sigma.len();
@@ -642,8 +648,9 @@ impl Mppi {
             }
         }
 
+        let price = self.config.lambda / self.sampler.effort_gain();
         for (i, g) in gradient.iter_mut().enumerate() {
-            *g *= self.config.lambda / sigma[i % per_step];
+            *g *= price / sigma[i % per_step];
         }
 
         gradient

@@ -380,13 +380,22 @@ scale, or a factor of one covariance for the whole plan.
 
 **What the weights correct.** The target stays the one of the configuration: the caller's cost plus
 `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)` with `Σ` from `sigma` and the control correlation, and `ũ` the reference
-or `αu`. Time correlation, annealing and custom covariances only change the sampling. Samples then
-carry the gradient of that control cost at the plan, `λ (û - ũ)ᵀ Σ⁻¹ v`. With `S = Σ` this is the
+or `αu`. Annealing and custom covariances only change the sampling. Samples then carry the gradient of that control cost at the plan, `λ (û - ũ)ᵀ Σ⁻¹ v`. With `S = Σ` this is the
 exact importance weight of the paper; for any other sampling covariance `S` it keeps the fixed
 point of the updates when the cost is quadratic. The alternatives are worse: the exact ratio of
 `N(û, S)` and `N(ũ, Σ)` leaves few effective samples in plan-sized dimensions, and letting `Σ`
-follow `S` would change what is optimal whenever a variant adapts its noise. With
-`persistence = 1` and no reference the weights depend on the rollout cost alone, as in DIAL-MPC,
+follow `S` would change what is optimal whenever a variant adapts its noise.
+
+Noise that is correlated over time is the exception: `Σ` grows by the factor `κ`, the largest sum
+of absolute correlations in a row of the correlation matrix `C`. Without a rollout cost an update
+moves the plan by `-S Σ⁻¹ (û - ũ)`. With `S = C ⊗ Σ` and no factor, that has eigenvalues up to
+about the number of steps over which the noise stays the same, and above `2` the plan overshoots
+`ũ` further each time. One or two samples then get all the weight, whatever `λ` is. `κ` bounds the
+eigenvalues by `1`. The exact price, with `C⁻¹`, is steep for the parts of a plan that the noise
+hardly contains. On a quadratic cost with low-pass noise it left about 5 of 256 effective samples,
+where `κ` leaves about 60.
+
+With `persistence = 1` and no reference the weights depend on the rollout cost alone, as in DIAL-MPC,
 LP-MPPI and CoVO-MPC.
 
 **Models.** `Proposal` works in the coordinates `z`, where the precisions are `1 + h/λ` with the

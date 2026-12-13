@@ -17,7 +17,11 @@ pub(super) struct Sampler {
     pub(super) deviations: Vec<f64>,
     /// The factor of the correlation over time, the same for every control; `None` is
     /// independent.
-    pub(super) time: Option<Lower>,
+    time: Option<Lower>,
+    /// The [gain](Lower::gain) of that correlation, at least `1`: how much further the noise moves
+    /// a plan than independent noise would, in its smoothest directions, as a factor on the
+    /// variance.
+    time_gain: f64,
     /// The factor of the correlation between the controls of one step; `None` is independent.
     pub(super) controls: Option<Lower>,
     /// The factor of a covariance over the whole plan, used instead of the fields above.
@@ -33,9 +37,26 @@ impl Sampler {
             per_step: sigma.len(),
             deviations: sigma.repeat(steps),
             time: None,
+            time_gain: 1.0,
             controls: None,
             full: None,
             scales: alloc::vec![1.0; steps],
+        }
+    }
+
+    /// Replaces the correlation over time.
+    pub(super) fn correlate_time(&mut self, time: Option<Lower>) {
+        self.time_gain = time.as_ref().map_or(1.0, Lower::gain);
+        self.time = time;
+    }
+
+    /// The factor on the variances by which control effort is priced, see
+    /// [`Mppi::set_noise`](super::Mppi::set_noise). A full covariance does not change the price.
+    pub(super) fn effort_gain(&self) -> f64 {
+        if self.full.is_some() {
+            1.0
+        } else {
+            self.time_gain
         }
     }
 
