@@ -410,11 +410,11 @@ closed-loop cost; settings not tuned per task):
 | low-pass noise | 76.9 | 75.1 | 1.7 | 1.6 |
 | coloured noise | 73.6 | 73.1 | 1.6 | 1.4 |
 | annealing | 90.3 | 81.6 | 1.4 | 1.1 |
-| optimal covariance, estimated Hessian | 103.7 | 80.2 | 2.6 | 2.3 |
-| variance reduction | 81.1 | 81.2 | 4.5 | 5.4 |
-| guide particle | 118.3 | 81.3 | 2.6 | 1.5 |
+| optimal covariance, estimated Hessian | 103.7 | 80.2 | 2.6 | 2.2 |
+| variance reduction | 80.6 | 81.1 | 4.7 | 4.3 |
+| guide particle | 89.7 | 77.8 | 1.6 | 1.3 |
 | dsMPPI | 75.6 | 74.7 | 1.3 | 1.1 |
-| CMA-ES (`trajectory`, `min_sigma = 0.5`) | 82.6 | 78.2 | 1.2 | 0.8 |
+| CMA-ES (`trajectory`, `min_sigma = 0.5`) | 82.2 | 78.2 | 1.2 | 0.8 |
 
 Methods that fit a quadratic model need a smooth cost: on an ill-conditioned quadratic, variance
 reduction is far ahead of plain MPPI, but a collision penalty has no useful Hessian. Guides pay off where the
@@ -583,7 +583,11 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
   deviations of the sampler; the weights stay exact. Smoothing applies to the Hessian, not to all
   sampling parameters.
 - **SVG-MPPI**: no kernel or prior terms, as in the paper. The gradient is preconditioned with the
-  sampling covariance, and the update samples around the chosen particle.
+  sampling covariance. The update samples around the cheapest plan on the way of any particle,
+  counting the price of control effort, where the paper takes the end of the way. The steps come from
+  few rollouts, and with a persistence below `1` they can end where that price leaves one or two
+  effective samples at any `λ`. The current plan is the start of the first particle, so a guide that
+  finds nothing better changes only the deviations.
 - **dsMPPI**: the fixed points are a mirrored Latin hypercube with normal quantiles instead of the
   optimised set of the paper, which takes a numerical optimisation per size and dimension. The mean has no
   momentum.
@@ -615,7 +619,7 @@ with fixed seeds per instance. The meta-GA uses linear ranking with scores 0.8..
 | Kicki, *LP-MPPI: Low-Pass Filtering for Efficient Model Predictive Path Integral Control* (arXiv:2503.11717) | Butterworth-filtered noise | `mppi::Noise` | stationary noise from its autocorrelation |
 | Vlahov et al., *Low Frequency Sampling in Model Predictive Path Integral Control* (arXiv:2404.03094) | noise with a power-law spectrum | `mppi::Noise` | no correlation between the ends of the plan |
 | Yi et al., *CoVO-MPC: Theoretical Analysis of Sampling-based MPC and Optimal Covariance Design* (arXiv:2401.07369) | optimal sampling covariance | `mppi::optimal_covariance` | least-squares Hessian if estimated |
-| Honda et al., *Stein Variational Guided Model Predictive Path Integral Control* (arXiv:2309.11040) | guide particles, fitted deviations | `mppi::Guide` | preconditioned steps |
+| Honda et al., *Stein Variational Guided Model Predictive Path Integral Control* (arXiv:2309.11040) | guide particles, fitted deviations | `mppi::Guide` | preconditioned steps; the cheapest plan on the way, with the price of effort |
 | Schramm et al., *Variance-Reduced Model Predictive Path Integral via Quadratic Model Approximation* (arXiv:2602.03639) | sampling from the solution of a quadratic model | `mppi::Model` | least-squares model, limited mean |
 | Walker et al., *Smooth Sampling-Based Model Predictive Control Using Deterministic Samples* (arXiv:2601.03893) | fixed points with permuted dimensions, elites, adaptive temperature and variances | `mppi::Points` and options of `Mppi` | Latin hypercube instead of optimised points |
 | Yin, Zhang, Tsiotras, *Risk-Aware Model Predictive Path Integral Control Using Conditional Value-at-Risk* (arXiv:2209.12842) | penalty on the conditional value at risk of disturbed rollouts | `risk` | common scenarios by default |

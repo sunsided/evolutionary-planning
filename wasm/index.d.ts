@@ -845,7 +845,8 @@ export interface MppiOptions {
   /**
    * SVG-MPPI: particles that first pick one way around an obstacle. Defaults: 1 particle,
    * 5 iterations, 32 samples, `step` 1, `deviations` from 0.2 to 1 times `sigma`. Only
-   * {@link Mppi.replan} uses it.
+   * {@link Mppi.replan} uses it. It works best with a `persistence` of 1: below that it often
+   * keeps the current plan and only fits the noise.
    */
   guide?: {
     particles?: number;

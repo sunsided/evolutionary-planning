@@ -60,9 +60,14 @@ impl Mppi {
         repair.apply(&mut self.nominal, self.bounds.as_ref(), violation)
     }
 
-    /// Moves the plan to the end of the best guide particle and fits the noise to its path.
-    /// Returns the cost of the new plan; if every particle failed, nothing changes.
-    fn follow<O, R>(&mut self, guide: Guide, objective: &mut O, rng: &mut R) -> f64
+    /// Moves the plan to the best one that a guide particle visited, counting the price of control
+    /// effort, and fits the noise to the path of that particle. Returns the rollout cost of the new
+    /// plan; if every particle failed, nothing changes.
+    ///
+    /// The gradient steps are noisy. When effort is expensive they can lead far away from the base
+    /// controls, where a few samples get all the weight at any temperature. The first particle
+    /// starts at the current plan, so the result is never worse than that.
+    pub(super) fn follow<O, R>(&mut self, guide: Guide, objective: &mut O, rng: &mut R) -> f64
     where
         O: Objective<Vec<f64>> + ?Sized,
         R: Rng + ?Sized,
@@ -75,7 +80,7 @@ impl Mppi {
                 start = self.perturbed(&start, rng);
             }
             let path = self.transport(guide, start, objective, rng);
-            if path.end_cost() < best.as_ref().map_or(f64::INFINITY, Path::end_cost) {
+            if path.best_total() < best.as_ref().map_or(f64::INFINITY, Path::best_total) {
                 best = Some(path);
             }
         }
@@ -85,9 +90,9 @@ impl Mppi {
         };
         self.sampler.deviations =
             guide.fit_deviations(&path, &self.config.sigma, self.config.lambda);
-        self.nominal = path.end().to_vec();
+        self.nominal = path.best().to_vec();
 
-        path.end_cost()
+        path.best_cost()
     }
 
     /// Moves one guide particle from `plan` towards cheaper plans: gradient steps on the
@@ -104,10 +109,8 @@ impl Mppi {
         O: Objective<Vec<f64>> + ?Sized,
         R: Rng + ?Sized,
     {
-        let mut path = Path {
-            costs: alloc::vec![sanitize(objective.evaluate(&plan))],
-            plans: alloc::vec![plan.clone()],
-        };
+        let cost = sanitize(objective.evaluate(&plan));
+        let mut path = Path::new(plan.clone(), cost, self.effort_cost(&plan));
         for _ in 0..guide.iterations {
             let samples: Vec<Vec<f64>> = (0..guide.samples)
                 .map(|_| self.perturbed(&plan, rng))
@@ -123,8 +126,8 @@ impl Mppi {
                 }
             }
 
-            path.costs.push(sanitize(objective.evaluate(&plan)));
-            path.plans.push(plan.clone());
+            let cost = sanitize(objective.evaluate(&plan));
+            path.visit(plan.clone(), cost, self.effort_cost(&plan));
         }
 
         path

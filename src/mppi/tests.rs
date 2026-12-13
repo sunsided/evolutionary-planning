@@ -690,6 +690,101 @@ fn best_is_the_cheapest_evaluated_sequence() {
     }
 }
 
+/// Forty guided updates on a quadratic whose minimum is far from zero controls, without
+/// persistence: the effective sample sizes of the second half and the final controller.
+fn guided_updates(particles: usize, lambda: f64, range: Option<(f64, f64)>) -> (Vec<f64>, Mppi) {
+    let mut mppi = Mppi::new(Config {
+        steps: 40,
+        lambda,
+        ..Config::default()
+    });
+    mppi.set_guide(Some(Guide {
+        particles,
+        ..Guide::default()
+    }));
+    mppi.set_weight_range(range);
+    let mut rng = SplitMix64::new(1);
+    let effective = (0..40)
+        .map(|_| mppi.replan(&mut quadratic(2.0), &mut rng).effective_samples)
+        .skip(20)
+        .collect();
+
+    (effective, mppi)
+}
+
+/// At a high temperature the weights are nearly even with a guide too: it does not leave the plan
+/// where the price of effort decides the weights.
+#[test]
+fn guided_samples_even_out_with_the_temperature() {
+    for particles in [1, 4] {
+        let (effective, _) = guided_updates(particles, 1000.0, None);
+        assert!(effective.iter().all(|&n| n > 150.0), "{effective:?}");
+    }
+}
+
+/// The temperature can keep the samples of a guided plan effective.
+#[test]
+fn temperature_adapts_to_guided_samples() {
+    for particles in [1, 4] {
+        let (effective, mppi) = guided_updates(particles, 1.0, Some((10.0, 30.0)));
+        let lambda = mppi.config().lambda;
+        assert!(effective.iter().all(|&n| n > 5.0), "{effective:?}");
+        assert!((0.1..2.0).contains(&lambda), "{lambda}");
+    }
+}
+
+/// The guide moves a plan far from the optimum to one that is cheaper with the price of effort,
+/// and reports its rollout cost without that price.
+#[test]
+fn guide_lowers_the_cost_with_effort() {
+    let mut mppi = Mppi::new(Config {
+        lambda: 0.1,
+        ..Config::default()
+    });
+    let before = quadratic(2.0)(&mppi.nominal) + mppi.effort_cost(&mppi.nominal);
+    let guide = Guide {
+        samples: 256,
+        ..Guide::default()
+    };
+    let cost = mppi.follow(guide, &mut quadratic(2.0), &mut SplitMix64::new(22));
+
+    assert!((cost - quadratic(2.0)(&mppi.nominal)).abs() < 1e-12);
+    assert!(cost + mppi.effort_cost(&mppi.nominal) < 0.5 * before);
+}
+
+/// The gradient of the price of effort is the one that the samples around a plan pay for, for
+/// every option that changes it.
+#[test]
+fn effort_cost_matches_its_gradient() {
+    let mut fraction = Mppi::new(Config {
+        steps: 3,
+        sigma: alloc::vec![0.5, 2.0],
+        lambda: 0.7,
+        persistence: 0.3,
+        ..Config::default()
+    });
+    fraction.set_control_correlation(&[1.0, 0.6, 0.6, 1.0]);
+    fraction.set_noise(Noise::Colored { exponent: 2.0 });
+    fraction.set_nominal(alloc::vec![0.4, -1.0, 0.3, 0.8, -0.2, 0.5]);
+    let mut reference = fraction.clone();
+    reference.set_reference(alloc::vec![0.1, 0.2, -0.3, 0.4, 0.5, -0.6]);
+
+    for mppi in [fraction, reference] {
+        let gradient = mppi.effort_gradient(&mppi.nominal);
+        let differences: Vec<f64> = (0..gradient.len())
+            .map(|i| {
+                let shifted = |by: f64| {
+                    let mut plan = mppi.nominal.clone();
+                    plan[i] += by;
+                    mppi.effort_cost(&plan)
+                };
+                (shifted(1e-4) - shifted(-1e-4)) / 2e-4
+            })
+            .collect();
+        assert_close(&differences, &gradient, 1e-7);
+    }
+}
+
 /// The temperature settles where the weights sum to the requested range.
 #[test]
 fn temperature_adapts_to_the_weights() {
