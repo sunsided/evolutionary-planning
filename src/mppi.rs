@@ -225,8 +225,8 @@ pub struct Plan {
     /// an average of samples and has not been evaluated itself.
     pub controls: Vec<f64>,
     /// The cheapest candidate of the control period, the one that [`Plan::min_cost`] belongs to;
-    /// `controls` if every rollout failed. Candidates are the samples of all stages and the end
-    /// of the best guide particle, but not the rollouts that only estimate a gradient or a model.
+    /// `controls` if every rollout failed. Candidates are the samples of all stages and the plan
+    /// that the guide chose, but not the rollouts that only estimate a gradient or a model.
     /// Executing it instead of the average avoids averages of incompatible plans, at the price of
     /// its noise.
     pub best: Vec<f64>,
@@ -657,31 +657,54 @@ impl Mppi {
     /// weight, with `Σ = S`, leaves far fewer effective samples for low-pass noise, since it is
     /// steep for the parts of a plan that the noise hardly contains.
     fn effort_gradient(&self, center: &[f64]) -> Vec<f64> {
-        let sigma = &self.config.sigma;
-        let per_step = sigma.len();
         let base = |i: usize| {
             self.reference.as_ref().map_or_else(
                 || self.config.persistence * self.nominal[i],
                 |reference| reference[i],
             )
         };
-        let mut gradient: Vec<f64> = (0..center.len())
-            .map(|i| (center[i] - base(i)) / sigma[i % per_step])
-            .collect();
+
+        self.priced((0..center.len()).map(|i| center[i] - base(i)).collect())
+    }
+
+    /// The implicit control cost of `plan` if it were the current one: `λ/2 (u - ũ)ᵀ Σ⁻¹ (u - ũ)`
+    /// from the reference, or `λ/2 (1 - α) uᵀ Σ⁻¹ u` with the [persistence](Config::persistence)
+    /// `α`. Its gradient is the [effort](Mppi::effort_gradient) that samples around `plan` pay for,
+    /// so it makes plans comparable that the updates may start from.
+    fn effort_cost(&self, plan: &[f64]) -> f64 {
+        let (offset, share) = match &self.reference {
+            Some(reference) => (
+                plan.iter().zip(reference).map(|(u, r)| u - r).collect(),
+                1.0,
+            ),
+            None => (plan.to_vec(), 1.0 - self.config.persistence),
+        };
+
+        0.5 * share * dot(&self.priced(offset.clone()), &offset)
+    }
+
+    /// `λ Σ⁻¹ · offset` with the covariance that prices control effort, see
+    /// [`Mppi::effort_gradient`].
+    fn priced(&self, mut offset: Vec<f64>) -> Vec<f64> {
+        let sigma = &self.config.sigma;
+        let per_step = sigma.len();
+        for (i, value) in offset.iter_mut().enumerate() {
+            *value /= sigma[i % per_step];
+        }
 
         if let Some(controls) = &self.sampler.controls {
             for step in 0..self.config.steps {
-                controls.solve(&mut gradient, step * per_step, 1);
-                controls.solve_transposed(&mut gradient, step * per_step, 1);
+                controls.solve(&mut offset, step * per_step, 1);
+                controls.solve_transposed(&mut offset, step * per_step, 1);
             }
         }
 
         let price = self.config.lambda / self.sampler.effort_gain();
-        for (i, g) in gradient.iter_mut().enumerate() {
-            *g *= price / sigma[i % per_step];
+        for (i, value) in offset.iter_mut().enumerate() {
+            *value *= price / sigma[i % per_step];
         }
 
-        gradient
+        offset
     }
 
     /// Derives the candidates from the samples by clamping them into the bounds.

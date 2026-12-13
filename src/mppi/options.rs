@@ -120,6 +120,10 @@ impl Mppi {
     /// that period only, and have no effect under [`Mppi::set_covariance`]. Control effort is
     /// still priced by `sigma`.
     ///
+    /// The guide only moves the plan to one that is cheaper with that price. With a
+    /// [`Config::persistence`](super::Config::persistence) below `1` it often finds none, and then
+    /// only the deviations change. It works best with a persistence of `1`.
+    ///
     /// # Panics
     ///
     /// Panics if a parameter of `guide` is out of its documented range.
