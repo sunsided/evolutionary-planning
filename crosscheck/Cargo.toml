@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 # The independent implementation to compare with.
-fcmaes-core = "0.5"
+fcmaes-core = "0.6"
 
 [dependencies.evolutionary-planning]
 path = ".."
