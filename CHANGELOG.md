@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7](https://github.com/sunsided/evolutionary-planning/compare/v0.1.6...v0.1.7) - 2026-12-28
+
+### Changed
+
+- bump typescript from 7.0.2 to 7.1.2 in /wasm in the npm-minor-patch group ([#44](https://github.com/sunsided/evolutionary-planning/pull/44))
+- Update fcmaes-core requirement from 0.5 to 0.6 in /crosscheck in the cargo-major group across 1 directory ([#43](https://github.com/sunsided/evolutionary-planning/pull/43))
+- Point the homepage to planningandsearch.rs
+
 ## [0.1.6](https://github.com/sunsided/evolutionary-planning/compare/v0.1.5...v0.1.6) - 2026-12-13
 
 ### Changed
